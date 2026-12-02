@@ -203,3 +203,25 @@ test('a task that can still start again cannot remove the worktree it continues 
   qa.status = 'failed'; engineering.workspacePath = '/retained/other'; assert.equal(worktreeRemovalBlocker(state, qa), null);
   engineering.workspacePath = '/retained/shared'; engineering.status = 'review'; assert.match(worktreeRemovalBlocker(state, qa) ?? '', /Other tasks still use this worktree: “Task engineering”\./);
 });
+
+test('an unfinished implementation follow-up that would inherit a done task’s worktree blocks its removal', () => {
+  const state = createState('live');
+  const item = (id: string, extra: Partial<Task> = {}): Task => ({ id, title: `Task ${id}`, description: 'Fixture.', departmentId: 'engineering', agentId: null, status: 'done', priority: 'medium', source: 'founder', runType: 'cli', missionRevision: 1, dependsOn: [], requiresDirection: false, evidence: [], artifact: '', createdAt: '2026-10-11T00:00:00.000Z', updatedAt: '2026-10-11T00:00:00.000Z', ...extra });
+  const parent = item('parent', { workspacePath: '/retained/parent' }), followUp = item('follow-up', { status: 'proposed', dependsOn: ['parent'] });
+  state.tasks = [parent, followUp];
+  // A non-delivery follow-up inherits its cli prerequisite's worktree when it runs; removing it would leave the follow-up only a hold.
+  for (const active of ['proposed', 'queued', 'waiting', 'paused', 'failed'] as const) { followUp.status = active; assert.match(worktreeRemovalBlocker(state, parent) ?? '', /Other tasks still use this worktree: “Task follow-up”\./, `a ${active} follow-up blocks`); }
+  for (const finished of ['done', 'dismissed'] as const) { followUp.status = finished; assert.equal(worktreeRemovalBlocker(state, parent), null, `a ${finished} follow-up does not block`); }
+  // A follow-up whose founder chose another prerequisite's worktree does not need this one.
+  followUp.status = 'proposed'; followUp.handoffWorkspacePath = '/retained/other';
+  assert.equal(worktreeRemovalBlocker(state, parent), null);
+  // A follow-up with another prerequisite in a different worktree can still be offered that one, so it does not block.
+  delete followUp.handoffWorkspacePath; const sibling = item('sibling', { workspacePath: '/retained/sibling' }); state.tasks.push(sibling); followUp.dependsOn = ['parent', 'sibling'];
+  assert.equal(worktreeRemovalBlocker(state, parent), null);
+  // A second prerequisite that shares the same worktree leaves nothing else to offer, so it still blocks.
+  sibling.workspacePath = '/retained/parent'; assert.match(worktreeRemovalBlocker(state, parent) ?? '', /“Task follow-up”/);
+  followUp.dependsOn = ['parent'];
+  // Work that never inherits a worktree (an audit task) does not block.
+  delete followUp.handoffWorkspacePath; followUp.runType = 'audit';
+  assert.equal(worktreeRemovalBlocker(state, parent), null);
+});

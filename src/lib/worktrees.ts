@@ -26,13 +26,16 @@ export function worktreeRemovalBlocker(state: WorkspaceState, task: Task, same: 
   const offering = state.decisions.filter((decision) => decision.status === 'open' && decision.options.some((option) => option.id.startsWith(HANDOFF_WORKTREE) && offers(option.id.slice(HANDOFF_WORKTREE.length))));
   // A done or dismissed task is finished with a worktree it records, and removal clears its record (done tasks cannot be dismissed, so a done
   // engineering task and its done QA handoff must not block each other). Another task that is not dismissed still relies on the worktree when it
-  // records it as its own or as its chosen handoff and is not done, when it is an unfinished delivery handoff (such as QA) of this task or of a
-  // done task whose own worktree it is, which can start only while that task records a worktree, or when such a decision asks about it.
+  // records it as its own or as its chosen handoff and is not done, when it is an unfinished task that would inherit it from this task or from a
+  // done task whose own worktree it is (a delivery handoff such as QA, which can start only while that task records a worktree, or any implementation
+  // follow-up left with no other prerequisite worktree, which would otherwise be offered only a hold) unless its founder chose a different worktree, or when such a decision asks about it.
   const shared = sharedWorktreeTasks(state, task, same);
+  // A follow-up with another prerequisite in a different retained worktree can still be offered that one by its handoff decision, so it is not stranded.
+  const otherWorktree = (item: Task) => item.dependsOn.some((id) => { const parent = state.tasks.find((candidate) => candidate.id === id); return !!parent && parent.runType === 'cli' && !!parent.workspacePath && !same(parent.workspacePath); });
   const owners = new Set([task.id, ...shared.filter((item) => item.status === 'done' && !!item.workspacePath && same(item.workspacePath)).map((item) => item.id)]);
   const others = state.tasks.filter((item) => item.id !== task.id && item.status !== 'dismissed' && (
     (item.status !== 'done' && shared.includes(item))
-    || (item.handoff === 'delivery' && item.status !== 'done' && item.dependsOn.some((id) => owners.has(id)))
+    || (item.status !== 'done' && (item.handoff === 'delivery' || item.runType === 'cli') && item.dependsOn.some((id) => owners.has(id)) && !(item.handoffWorkspacePath && !same(item.handoffWorkspacePath)) && (item.handoff === 'delivery' || !otherWorktree(item)))
     || offering.some((decision) => decision.taskIds.includes(item.id))));
   if (others.length) return `Other tasks still use this worktree: ${others.map((item) => `“${item.title}”`).join(', ')}. It can be removed only when every other task that references it is done or dismissed, and none waits to inherit it or has an open handoff decision that offers it.`;
   // The same holds for this task when it can still start again (it is not in review, done or dismissed) and continues from a done prerequisite whose
