@@ -1,40 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { TestContext } from 'node:test';
 import type { Task } from '../src/lib/types.ts';
 import { WorkspaceEngine, validateAction, validateTemplate } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
-import { appendCheckpoint, createCheckpoint, HISTORY_BYTE_LIMIT, HISTORY_RETAINED_LIMIT, WorkspaceStore, freshWorkspace } from '../server/store.ts';
+import { appendCheckpoint, createCheckpoint, HISTORY_BYTE_LIMIT, HISTORY_RETAINED_LIMIT, freshWorkspace } from '../server/store.ts';
 import type { HistoryEntry, WorkspaceState } from '../src/lib/types.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS, providerLabels } from '../src/lib/provider-labels.ts';
-
-const now = '2026-10-11T00:00:00.000Z';
-function task(id: string, extra: Partial<Task> = {}): Task {
-  return { id, title: id, description: 'Perform one scoped task.', departmentId: 'marketing', agentId: 'agent-marketing', status: 'proposed', priority: 'medium', source: 'founder', runType: 'cli', missionRevision: 1, dependsOn: [], requiresDirection: false, evidence: [], artifact: '', createdAt: now, updatedAt: now, ...extra };
-}
-async function waitFor(check: () => boolean): Promise<void> {
-  const deadline = Date.now() + 2000;
-  while (!check()) { if (Date.now() >= deadline) throw new Error('Timed out waiting for the engine.'); await new Promise<void>((resolve) => setImmediate(resolve)); }
-}
-async function fixture(t: TestContext, options: { tasks?: Task[]; run?: EngineAdapters['runProviderTask']; findings?: Awaited<ReturnType<EngineAdapters['inspectRepository']>>['findings']; now?: () => Date } = {}) {
-  const directory = await mkdtemp(join(tmpdir(), 'startup-engine-')); const repo = join(directory, 'repo'); await mkdir(repo);
-  const store = new WorkspaceStore(join(directory, 'state')); const saved = freshWorkspace();
-  saved.activeMode = 'live'; saved.live.company.repoPath = repo; saved.live.company.mission = 'Make one useful developer product.'; saved.live.tasks = options.tasks ?? [];
-  await store.save(saved);
-  let inspections = 0; const calls: Parameters<EngineAdapters['runProviderTask']>[0][] = [];
-  const adapters: EngineAdapters = {
-    checkProviders: async () => [{ id: 'claude', installed: true, authenticated: true, detail: 'Fake test provider', checkedAt: now }, { id: 'codex', installed: true, authenticated: true, detail: 'Fake test provider', checkedAt: now }],
-    inspectRepository: async (path) => { inspections++; return { repoPath: path, summary: 'Observed metadata only; no scripts run.', findings: options.findings ?? [] }; },
-    runProviderTask: async (input) => { calls.push(input); return options.run ? options.run(input) : { exitCode: 0, stdout: 'A draft, not a verified test result.', stderr: '', workspacePath: join(directory, 'retained') }; },
-  };
-  const engine = await WorkspaceEngine.open(store, adapters, { scheduler: false, ...(options.now ? { now: options.now } : {}) });
-  t.after(async () => { await engine.close(); await rm(directory, { recursive: true, force: true }); });
-  return { engine, store, repo, adapters, calls, inspectionCount: () => inspections };
-}
+import { fixture, now, task, waitFor } from './helpers/engine-fixture.ts';
 
 test('demo is a clearly sourced ten-role replay and never invokes a native provider', async (t) => {
   const { engine, calls } = await fixture(t);

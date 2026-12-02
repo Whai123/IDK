@@ -558,7 +558,7 @@ npx playwright test -g "<test title>"                                # one e2e t
 Requirements:
 
 - `git` on PATH with worktree support. Fixtures pass `-c user.name/-c user.email`, so no global identity is needed.
-- For e2e, Chromium at `CHROMIUM_PATH`. SwiftShader flags let WebGL render headless.
+- For e2e, Chromium at `CHROMIUM_PATH`. SwiftShader flags let WebGL render headless. With full Chromium's new headless mode, trusted clicks are not routed into the process-isolated `sandbox="allow-scripts"` preview frame, so the preview interaction test fails; `chrome-headless-shell` or a headed run under `xvfb-run` passes. Headed Chromium is unaffected.
 - Nothing may be listening on `:5173` (`reuseExistingServer:false` plus `strictPort`) or `:4174`. The spec hard-codes the API at `127.0.0.1:4174` and Playwright does not override `STARTUP_PORT`, so with `:4174` taken, setup actions such as `reset_demo` can reach whatever server already listens there.
 
 Test conventions:

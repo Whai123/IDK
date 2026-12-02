@@ -98,7 +98,7 @@ npm run build
 npm run test:e2e
 ```
 
-Browser tests use Chromium. Set `CHROMIUM_PATH` to its executable if it is not available at `/usr/bin/chromium`. Stop the development server before running browser tests: the suite starts its own server and refuses to reuse an occupied port. Tests use temporary repository fixtures and isolated workspace state; provider tests use subprocess stubs rather than billable model calls.
+Browser tests use Chromium. Set `CHROMIUM_PATH` to its executable if it is not available at `/usr/bin/chromium`. In recent full Chromium builds, new headless mode does not deliver trusted clicks into the process-isolated sandboxed preview frame, so the interactive preview test fails there even though headed Chromium works. Point `CHROMIUM_PATH` at a `chrome-headless-shell` build, or run the suite headed under `xvfb-run`. Stop the development server before running browser tests: the suite starts its own server and refuses to reuse an occupied port. Tests use temporary repository fixtures and isolated workspace state; provider tests use subprocess stubs rather than billable model calls.
 
 Workspace data is saved locally in the ignored `.startup-workspace` directory. Set `STARTUP_STATE_DIR` to choose a different location, and `STARTUP_PORT` to change the API port. The Vite proxy uses the same port setting.
 
