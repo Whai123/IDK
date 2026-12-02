@@ -106,6 +106,10 @@ export class WorkspaceEngine {
   private unsaved = new Set<string>();
   // A scheduled inspection scans outside the lock; while it does, later ticks do not start another scan.
   private inspecting = false;
+  // connect_repo requests are numbered when dispatched; `connected` is the number of the last one applied. Their scans can finish in any order,
+  // so a connect_repo older than the applied one is refused, as is an inspection scanned before a connect_repo was applied (also a switch back).
+  private connectRequests = 0;
+  private connected = 0;
   private constructor(private data: PersistedWorkspace, readonly store: WorkspaceStore, private adapters: EngineAdapters, private now: () => Date) { this.persisted = { demo: structuredClone(data.demo), live: structuredClone(data.live) }; }
 
   static async open(store: WorkspaceStore, adapters: EngineAdapters, options: { now?: () => Date; scheduler?: boolean } = {}): Promise<WorkspaceEngine> {
@@ -124,6 +128,13 @@ export class WorkspaceEngine {
       for (const task of running) { task.status = 'paused'; task.updatedAt = engine.time(); engine.data.pausedFrom[task.id] = 'queued'; }
       live.runtime.status = 'interrupted'; live.runtime.error = 'The server stopped during a job. Its task is paused; inspect retained evidence before resuming.'; live.runtime.activeTaskId = null;
       engine.activity(live, 'Interrupted work recovered', live.runtime.error);
+    }
+    // Older versions did not record repository findings in unstartedTaskIds. A finding that never ran a provider job (no agent evidence) and is
+    // still proposed or waiting, also while paused, is recorded now, so answering its direction returns it to 'proposed' instead of queuing it.
+    const findingIds = new Set(Object.entries(engine.data.findingTaskIds).filter(([key]) => !/\0(?:qa:|founder:|workspace-audit$)/.test(key)).map(([, id]) => id));
+    for (const task of live.tasks) {
+      const status = task.status === 'paused' ? engine.data.pausedFrom[task.id] : task.status;
+      if (findingIds.has(task.id) && task.source === 'repo' && task.runType === 'cli' && (status === 'proposed' || status === 'waiting') && !task.evidence.some((item) => item.source === 'agent') && !engine.data.unstartedTaskIds?.includes(task.id)) (engine.data.unstartedTaskIds ??= []).push(task.id);
     }
     live.providers = await adapters.checkProviders();
     engine.data.demo.providers = structuredClone(live.providers);
@@ -265,19 +276,21 @@ export class WorkspaceEngine {
 
   // Repository scans and provider checks can be slow, so they run before the lock and do not block other actions or provider results.
   // dispatch applies them under the lock only after re-checking what they depended on: the connected repository, or no running job.
-  private async scan(action: Extract<WorkspaceAction, { type: 'connect_repo' | 'inspect_repo' }>): Promise<{ path: string; inspection: Inspection; providers?: ProviderStatus[] }> {
+  // `connect` is the request number of a connect_repo, or for inspect_repo the last applied connect when the scan started; both are taken synchronously.
+  private async scan(action: Extract<WorkspaceAction, { type: 'connect_repo' | 'inspect_repo' }>): Promise<{ path: string; connect: number; inspection: Inspection; providers?: ProviderStatus[] }> {
     if (this.closed) throw new ActionError('The workspace is shutting down.', 503);
     if (action.type === 'inspect_repo') {
       const state = this.data[this.data.activeMode];
       if (state.mode !== 'live') throw new ActionError('Connect a repository to run a real inspection.', 409);
       if (!state.company.repoPath) throw new ActionError('Connect a local repository first.', 409);
-      return { path: state.company.repoPath, inspection: await this.adapters.inspectRepository(state.company.repoPath) };
+      return { path: state.company.repoPath, connect: this.connected, inspection: await this.adapters.inspectRepository(state.company.repoPath) };
     }
+    const connect = ++this.connectRequests;
     const path = await realpath(action.path).catch(() => { throw new ActionError('That local repository path does not exist.'); });
     if (!(await stat(path)).isDirectory()) throw new ActionError('The repository path must be a directory.');
     if (this.job) throw new ActionError('Pause the running provider job before changing repositories.', 409);
     const inspection = await this.adapters.inspectRepository(path);
-    return { path, inspection, providers: await this.adapters.checkProviders() };
+    return { path, connect, inspection, providers: await this.adapters.checkProviders() };
   }
 
   async dispatch(input: unknown): Promise<ActionResponse> {
@@ -305,6 +318,8 @@ export class WorkspaceEngine {
           case 'connect_repo': {
             // A job may have started while scan() ran.
             if (this.job) throw new ActionError('Pause the running provider job before changing repositories.', 409);
+            // The connect_repo requested last wins, as when connects ran one at a time in the lock.
+            if (scanned!.connect < this.connected) throw new ActionError('A later repository connection was applied while this one was being inspected.', 409);
             const { path, inspection, providers } = scanned!;
             state = this.data.live; this.data.activeMode = 'live';
             // Repo tasks and founder tasks created while a repository was connected (registered in findingTaskIds) belong to that repository.
@@ -420,7 +435,7 @@ export class WorkspaceEngine {
             this.activity(state, 'Team template imported', `${state.agents.length} roles loaded. Repository access, provider permissions, and task history were not imported.`); break;
           case 'inspect_repo':
             if (state.mode !== 'live') throw new ActionError('Connect a repository to run a real inspection.', 409);
-            if (state.company.repoPath !== scanned!.path) throw new ActionError('The connected repository changed during the inspection. Inspect it again.', 409);
+            if (state.company.repoPath !== scanned!.path || this.connected !== scanned!.connect) throw new ActionError('The connected repository changed during the inspection. Inspect it again.', 409);
             this.inspect(state, scanned!.inspection); break;
           case 'run_demo_cycle':
             if (state.mode !== 'demo') throw new ActionError('Sample replay is available only in demo mode.', 409);
@@ -438,6 +453,7 @@ export class WorkspaceEngine {
         // After an irreversible change, a failed save must not restore records of what no longer exists: keep the change in memory and report it, as for a provider job.
         if (irreversible) { await this.persistJob(action.type, titles[action.type], detail, irreversible); if (this.unsaved.size) notice = `${notice ?? ''} The change could not be saved; it is kept until a later save succeeds.`.trim(); }
         else await this.persist(action.type, titles[action.type], detail, action.type === 'reset_demo' ? ['demo'] : []);
+        if (action.type === 'connect_repo') this.connected = scanned!.connect;
         this.emit(); this.pump();
         return { state: this.getState(), ...(notice ? { notice } : {}) };
       } catch (error) { this.data = before; throw error; }
@@ -534,7 +550,7 @@ export class WorkspaceEngine {
 
   async tick(): Promise<void> {
     if (this.closed || this.data.activeMode !== 'live') return;
-    const state = this.data.live, path = state.company.repoPath;
+    const state = this.data.live, path = state.company.repoPath, connected = this.connected;
     if (!this.inspecting && !state.config.paused && state.config.autoInspect && path && state.runtime.nextCycleAt && this.now().getTime() >= Date.parse(state.runtime.nextCycleAt)) {
       this.inspecting = true;
       try { await this.dispatch({ type: 'inspect_repo' }); }
@@ -542,9 +558,9 @@ export class WorkspaceEngine {
         // Record the failure and back off until the next cycle. If saving fails too (for example, the disk is full),
         // keep the error and back-off in memory and still notify subscribers instead of rejecting out of the timer.
         // close() may have run meanwhile (the dispatch then rejects with 503); never write over the shutdown state.
-        // The founder may also have switched repositories or modes during the scan; connect_repo inspects the new repository itself, so discard it.
+        // The founder may also have switched modes, or switched or reconnected repositories, during the scan; connect_repo inspects the repository itself, so discard it.
         await this.locked(async () => {
-          if (this.closed || this.data.activeMode !== 'live' || this.data.live.company.repoPath !== path) return;
+          if (this.closed || this.data.activeMode !== 'live' || this.data.live.company.repoPath !== path || this.connected !== connected) return;
           const live = this.data.live, message = (error as Error).message;
           live.runtime.error = message; live.runtime.nextCycleAt = new Date(this.now().getTime() + live.config.cycleSeconds * 1000).toISOString();
           try { await this.persist('inspection_error', 'Inspection error recorded', message); }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { WorkspaceState } from '../src/lib/types.ts';
+import type { Decision, WorkspaceState } from '../src/lib/types.ts';
 import { WorkspaceEngine } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { fixture, now, task, waitFor } from './helpers/engine-fixture.ts';
@@ -126,6 +126,56 @@ test('S1: a scheduled inspection scans outside the lock, does not overlap itself
   assert.equal(engine.getHistory().entries.some((entry) => entry.kind === 'inspection_error'), false);
 });
 
+test('S1: concurrent connect_repo requests are applied in request order, whichever scan finishes first', async (t) => {
+  const { engine, adapters } = await fixture(t);
+  const first = await otherRepo(t), second = await otherRepo(t);
+  const scan = gate(); let scanning = false;
+  adapters.inspectRepository = async (path) => {
+    if (path === first && !scanning) { scanning = true; await scan.wait; return { repoPath: path, summary: 'First.', findings: [finding('first', 'First repository proposal')] }; }
+    return { repoPath: path, summary: 'Second.', findings: [finding('second', 'Second repository proposal')] };
+  };
+  const connectingFirst = engine.dispatch({ type: 'connect_repo', path: first });
+  connectingFirst.catch(() => {});
+  await waitFor(() => scanning);
+  try { await engine.dispatch({ type: 'connect_repo', path: second }); } finally { scan.open(); }
+  await assert.rejects(connectingFirst, (error: Error & { status?: number }) => error.status === 409 && /later repository connection/.test(error.message));
+  const state = engine.getState();
+  assert.equal(state.company.repoPath, second, 'the connection requested last wins');
+  assert.equal(state.tasks.find((item) => item.title === 'Second repository proposal')?.status, 'proposed', 'the earlier request does not pause the later repository’s findings');
+  assert.equal(state.tasks.some((item) => item.title === 'First repository proposal'), false);
+  await engine.dispatch({ type: 'connect_repo', path: first });
+  assert.equal(engine.getState().company.repoPath, first, 'a new request is applied afterwards');
+});
+
+test('S1: an inspection overtaken by switching away and back, or by a reconnect, is refused and a scheduled one is discarded', async (t) => {
+  let clock = Date.parse(now);
+  const { engine, adapters, repo } = await fixture(t, { now: () => new Date(clock) });
+  const other = await otherRepo(t);
+  let hold: ReturnType<typeof gate> | null = null, held = 0;
+  adapters.inspectRepository = async (path) => {
+    const current = hold; hold = null;
+    if (current) { held++; await current.wait; return { repoPath: path, summary: 'Stale scan.', findings: [finding('stale', 'Stale proposal')] }; }
+    return { repoPath: path, summary: 'Fresh scan.', findings: [] };
+  };
+  const manual = gate(); hold = manual;
+  const inspecting = engine.dispatch({ type: 'inspect_repo' });
+  inspecting.catch(() => {});
+  await waitFor(() => held === 1);
+  try { await engine.dispatch({ type: 'connect_repo', path: other }); await engine.dispatch({ type: 'connect_repo', path: repo }); } finally { manual.open(); }
+  await assert.rejects(inspecting, (error: Error & { status?: number }) => error.status === 409 && /repository changed/.test(error.message));
+  await engine.dispatch({ type: 'set_config', config: { autoInspect: true } });
+  clock = Date.parse(engine.getState().runtime.nextCycleAt!) + 1;
+  const scheduled = gate(); hold = scheduled;
+  const cycle = engine.tick(); await waitFor(() => held === 2);
+  try { await engine.dispatch({ type: 'connect_repo', path: repo }); } finally { scheduled.open(); }
+  await cycle;
+  const state = engine.getState();
+  assert.equal(state.company.repoPath, repo);
+  assert.equal(state.tasks.some((item) => item.title === 'Stale proposal'), false, 'a scan older than the latest connect adds nothing');
+  assert.equal(state.runtime.error, null, 'the overtaken scheduled scan records no error');
+  assert.equal(engine.getHistory().entries.some((entry) => entry.kind === 'inspection_error'), false);
+});
+
 test('S2: a repository finding that needs direction returns to proposed after the answer and needs an explicit start', async (t) => {
   const { engine, store, adapters, calls } = await fixture(t, { findings: [finding('docs', 'Clarify the setup guide', { requiresDirection: true })] });
   await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
@@ -154,6 +204,34 @@ test('S2: a direction finding paused by a mission change also returns to propose
   for (const decision of engine.getState().decisions.filter((item) => item.status === 'open')) await engine.dispatch({ type: 'resolve_decision', decisionId: decision.id, optionId: 'continue' });
   await engine.tick(); await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(statusOf(engine, created.id), 'proposed'); assert.equal(calls.length, 0);
+});
+
+test('S2: findings saved by older versions that never ran a job also need an explicit start after the answer', async (t) => {
+  const { engine, store, adapters, repo, calls } = await fixture(t);
+  await engine.close();
+  const saved = await store.load();
+  const decision = (id: string, taskId: string): Decision => ({ id, title: `Direction needed: ${taskId}`, context: 'Saved by an older version.', departmentId: 'product', options: [{ id: 'continue', label: 'Continue with my direction', description: 'Shared with subsequent jobs.' }], recommendationId: null, taskIds: [taskId], status: 'open', answer: null, source: 'repo', createdAt: now, answeredAt: null });
+  // Older versions did not record findings in unstartedTaskIds. 'asked' already ran: its provider asked for direction. A QA handoff is not a finding.
+  saved.live.tasks = [
+    task('waiting', { source: 'repo', status: 'waiting', requiresDirection: true }),
+    task('paused', { source: 'repo', status: 'paused', requiresDirection: true }),
+    task('asked', { source: 'repo', status: 'waiting', requiresDirection: true, evidence: [{ id: 'result', label: 'claude job result', detail: 'Exit code: 0.', kind: 'command', source: 'agent', recordedAt: now }] }),
+    task('parent', { source: 'repo', status: 'review', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: join(repo, 'retained') }),
+    task('qa', { source: 'repo', status: 'waiting', departmentId: 'engineering', agentId: 'agent-engineer', dependsOn: ['parent'], handoff: 'delivery' }),
+  ];
+  saved.findingTaskIds = { [`${repo}\0product:define-first-outcome`]: 'waiting', [`${repo}\0engineering:confirm-project-stack`]: 'paused', [`${repo}\0marketing:draft-project-preview`]: 'asked', [`${repo}\0qa:parent`]: 'qa' };
+  saved.pausedFrom = { paused: 'waiting' };
+  saved.live.decisions = [decision('d-waiting', 'waiting'), decision('d-paused', 'paused'), decision('d-asked', 'asked')];
+  saved.live.config.allowProviderRuns = true; delete saved.unstartedTaskIds;
+  await store.save(saved);
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  try {
+    for (const id of ['d-waiting', 'd-paused', 'd-asked']) await restarted.dispatch({ type: 'resolve_decision', decisionId: id, answer: 'Lead with the quick start.' });
+    await waitFor(() => statusOf(restarted, 'asked') === 'review' && statusOf(restarted, 'qa') === 'review');
+    await restarted.tick(); await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(statusOf(restarted, 'waiting'), 'proposed'); assert.equal(statusOf(restarted, 'paused'), 'proposed');
+    assert.deepEqual(calls.map((call) => call.task.id).sort(), ['asked', 'qa'], 'only the finding that already ran a job, and the QA handoff, continue on their own');
+  } finally { await restarted.close(); }
 });
 
 test('S3: a founder task created while a repository is connected is paused on a switch and cannot be resumed on the other repository', async (t) => {
