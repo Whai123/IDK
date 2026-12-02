@@ -81,7 +81,7 @@ test('A2: resuming a task whose prerequisites were accepted while it was paused 
   assert.equal(statusOf(engine, 'child'), 'queued');
 });
 
-test('A2: resuming a task whose direction was answered while it was paused re-evaluates it and lets it run', async (t) => {
+test('A2: resuming a task whose direction was answered while it was paused re-evaluates it and lets it run once started', async (t) => {
   const findings = [{ key: 'docs', title: 'Clarify the setup guide', description: 'The setup guide needs a direction.', departmentId: 'marketing' as const, priority: 'medium' as const, requiresDirection: true, evidence: [] }];
   const { engine, calls } = await fixture(t, { findings });
   await engine.dispatch({ type: 'inspect_repo' });
@@ -90,6 +90,9 @@ test('A2: resuming a task whose direction was answered while it was paused re-ev
   await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), finding.id)!.id, answer: 'Lead with the quick start.' });
   await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
   await engine.dispatch({ type: 'task_action', taskId: finding.id, action: 'resume' });
+  // A never-started finding leaves 'waiting' but still needs an explicit Start.
+  assert.equal(statusOf(engine, finding.id), 'proposed'); assert.equal(calls.length, 0);
+  await engine.dispatch({ type: 'task_action', taskId: finding.id, action: 'start' });
   await waitFor(() => statusOf(engine, finding.id) === 'review');
   assert.equal(calls.length, 1);
 });
