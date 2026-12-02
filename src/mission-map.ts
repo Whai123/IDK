@@ -76,11 +76,13 @@ export function decisionImpact(decision: Decision, state: WorkspaceState): Decis
     } : task),
   };
   const candidates = prospective.tasks.filter((task) => visited.has(task.id) && !terminalStatuses.has(task.status));
+  // The engine leaves a task the founder paused paused when its decision is answered; only resume releases it.
+  const founderPaused = (task: Task) => task.status === 'paused' && !!task.pausedByFounder;
   const readyAfterAnswerIds = decision.status === 'open' ? candidates.filter((task) => {
     const previous = state.tasks.find((candidate) => candidate.id === task.id)!;
-    return !describeHandoff(previous, state).ready && describeHandoff(task, prospective).ready;
+    return !founderPaused(task) && !describeHandoff(previous, state).ready && describeHandoff(task, prospective).ready;
   }).map((task) => task.id) : [];
-  const stillBlockedIds = candidates.filter((task) => !describeHandoff(task, prospective).ready).map((task) => task.id);
+  const stillBlockedIds = candidates.filter((task) => founderPaused(task) || !describeHandoff(task, prospective).ready).map((task) => task.id);
   const explanations = [
     decision.status === 'open' ? 'Your answer is shared with subsequent provider jobs. It clears this direction request; it does not complete tasks or their prerequisites.' : 'This direction request has already been answered. No new release is predicted.',
     'Ready means direction and prerequisite requirements are satisfied. Proposed work still needs to be queued; team pause, repository access and provider settings still apply.',
@@ -88,7 +90,8 @@ export function decisionImpact(decision: Decision, state: WorkspaceState): Decis
   for (const task of candidates.filter((item) => stillBlockedIds.includes(item.id))) {
     const handoff = describeHandoff(task, prospective);
     const reasons = [...(handoff.needsDirection ? ['another direction request remains open'] : []), ...handoff.prerequisites.filter((parent) => !parent.ready).map((parent) => `${parent.title}: ${parent.reason}`)];
-    explanations.push(`${task.title} remains blocked: ${reasons.join(' ')}.`);
+    if (founderPaused(task)) explanations.push(`${task.title} stays paused: you paused this task, and answering does not resume it. Resume it when you are ready.`);
+    if (reasons.length) explanations.push(`${task.title} remains blocked: ${reasons.join(' ')}.`);
   }
   const missing = [...new Set(decision.taskIds)].filter((id) => !known.has(id));
   if (missing.length) explanations.push(`${missing.length} referenced ${missing.length === 1 ? 'task is' : 'tasks are'} missing from this workspace; no release is predicted for them.`);

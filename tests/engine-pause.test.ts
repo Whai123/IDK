@@ -117,3 +117,39 @@ test('A3: switching repositories away and back keeps the original pausedFrom of 
   await engine.dispatch({ type: 'task_action', taskId: 'repo-proposed', action: 'resume' });
   assert.equal(statusOf(engine, 'repo-queued'), 'queued'); assert.equal(statusOf(engine, 'repo-proposed'), 'proposed');
 });
+
+test('A1: a held handoff of a founder-paused task survives a prerequisite reopening before resume', async (t) => {
+  // "sibling" runs in first's worktree and changes it, which sends the accepted "first" back to review.
+  const { engine, calls } = await fixture(t, {
+    tasks: [task('first', { status: 'done', workspacePath: '/retained/first' }), task('second', { status: 'done', workspacePath: '/retained/second' }), task('combined', { status: 'queued', dependsOn: ['first', 'second'] }), task('sibling', { status: 'proposed', dependsOn: ['first'] })],
+    run: async (input) => ({ exitCode: 0, stdout: 'Draft', stderr: '', ...(input.upstreamWorkspacePath ? { workspacePath: input.upstreamWorkspacePath } : {}), worktreeChanged: input.task.id === 'sibling' }),
+  });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => statusOf(engine, 'combined') === 'waiting');
+  await engine.dispatch({ type: 'task_action', taskId: 'combined', action: 'pause' });
+  await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), 'combined')!.id, optionId: 'handoff:hold' });
+  assert.equal(statusOf(engine, 'combined'), 'paused');
+  await engine.dispatch({ type: 'task_action', taskId: 'sibling', action: 'start' });
+  await waitFor(() => statusOf(engine, 'sibling') === 'review' && statusOf(engine, 'first') === 'review');
+  await engine.dispatch({ type: 'task_action', taskId: 'combined', action: 'resume' });
+  assert.equal(statusOf(engine, 'combined'), 'proposed', 'the hold is kept although a prerequisite is back in review');
+  await engine.dispatch({ type: 'task_action', taskId: 'first', action: 'accept' });
+  await engine.tick(); await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(statusOf(engine, 'combined'), 'proposed', 're-accepting the prerequisite does not re-queue the held task');
+  assert.equal(openDecisionFor(engine.getState(), 'combined'), undefined, 'the handoff question is not asked again');
+  assert.deepEqual(calls.map((call) => call.task.id), ['sibling']);
+});
+
+test('A3: a saved pausedFrom of paused from an earlier version is restored as queued on the first resume or decision release', async (t) => {
+  const { engine, store, adapters } = await fixture(t, { tasks: [task('resumed', { source: 'repo', status: 'paused' }), task('released', { source: 'repo', status: 'paused', requiresDirection: true })] });
+  await engine.close();
+  const saved = await store.load(); saved.pausedFrom.resumed = 'paused'; saved.pausedFrom.released = 'paused';
+  saved.live.decisions.unshift({ id: 'legacy-decision', title: 'Direction needed: released', context: 'Saved by an earlier version.', departmentId: 'marketing', options: [{ id: 'continue', label: 'Continue with my direction', description: 'Shared with subsequent jobs.' }], recommendationId: null, taskIds: ['released'], status: 'open', answer: null, source: 'repo', createdAt: now, answeredAt: null });
+  await store.save(saved);
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  await restarted.dispatch({ type: 'task_action', taskId: 'resumed', action: 'resume' });
+  assert.equal(statusOf(restarted, 'resumed'), 'queued');
+  await restarted.dispatch({ type: 'resolve_decision', decisionId: 'legacy-decision', optionId: 'continue' });
+  assert.equal(statusOf(restarted, 'released'), 'queued');
+  await restarted.close();
+});

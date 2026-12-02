@@ -78,6 +78,17 @@ test('decision traversal handles cycles and missing references without predictin
   assert.deepEqual(decisionImpact(answered, state([a, b], [answered])).readyAfterAnswerIds, []);
 });
 
+test('a task the founder paused is not predicted to be released by an answer, unlike an engine-paused one', () => {
+  const engineHeld = task('engine-held', { status: 'paused', requiresDirection: true });
+  const founderHeld = task('founder-held', { title: 'Campaign', status: 'paused', requiresDirection: true, pausedByFounder: true });
+  const card = decision('mission', [engineHeld.id, founderHeld.id]);
+  const result = decisionImpact(card, state([engineHeld, founderHeld], [card]));
+  assert.deepEqual(result.readyAfterAnswerIds, ['engine-held']);
+  assert.deepEqual(result.stillBlockedIds, ['founder-held']);
+  assert.match(result.explanations.join(' '), /Campaign stays paused: you paused this task/);
+  assert.doesNotMatch(result.explanations.join(' '), /Campaign remains blocked/);
+});
+
 test('answering a card does not claim to unlock a downstream task that was already ready', () => {
   const accepted = task('accepted', { status: 'done' });
   const downstream = task('downstream', { dependsOn: [accepted.id] });

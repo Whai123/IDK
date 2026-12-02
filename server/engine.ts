@@ -154,6 +154,8 @@ export class WorkspaceEngine {
   private dependenciesDone(state: WorkspaceState, task: Task): boolean {
     return task.dependsOn.every((id) => state.tasks.some((parent) => parent.id === id && (task.handoff === 'delivery' ? ['review', 'done'].includes(parent.status) && !!parent.workspacePath : parent.status === 'done')));
   }
+  // The status a paused task returns to. Workspaces saved by older versions can hold 'paused' here (a repo switch away and back re-paused a paused task); treat it as missing.
+  private pausedStatus(id: string): TaskStatus { const status = this.data.pausedFrom[id]; return status && status !== 'paused' ? status : 'queued'; }
   private directionOpen(state: WorkspaceState, task: Task): boolean { return state.decisions.some((decision) => decision.status === 'open' && decision.taskIds.includes(task.id)); }
   private taskMatchesRepo(state: WorkspaceState, task: Task): boolean {
     const entry = Object.entries(this.data.findingTaskIds).find(([, id]) => id === task.id);
@@ -192,7 +194,7 @@ export class WorkspaceEngine {
       this.abortTask(task.id); task.status = 'paused'; task.requiresDirection = true; task.updatedAt = this.time();
     }
     if (affected.length) state.decisions.unshift({ id: randomUUID(), title: 'Confirm the team’s direction after the mission change', context: `Mission revision ${state.company.missionRevision}: ${mission}\n${affected.length} unfinished mission-dependent tasks are paused. Audit work remains independent. Explain how existing plans should relate to the new mission; no replacement plan has been generated.`, departmentId: 'product', options: [
-      { id: 'continue', label: 'Continue the existing plans', description: 'Release existing tasks with the updated mission and your shared explanation.' },
+      { id: 'continue', label: 'Continue the existing plans', description: 'Release existing tasks with the updated mission and your shared explanation. Tasks you paused yourself stay paused until you resume them.' },
       { id: 'revise', label: 'Revise before continuing', description: 'Add the required changes in your answer; the team receives them when tasks resume.' },
     ], recommendationId: null, taskIds: affected.map((task) => task.id), status: 'open', answer: null, source: state.mode === 'demo' ? 'sample' : 'founder', createdAt: this.time(), answeredAt: null });
     this.message(state, `Founder updated the mission (revision ${state.company.missionRevision}): ${mission}`, 'founder', 'Founder');
@@ -289,7 +291,7 @@ export class WorkspaceEngine {
               if (task.status === 'waiting') task.status = 'proposed';
               else if (task.status === 'paused') this.data.pausedFrom[id] = 'proposed';
             }
-            for (const id of decision.taskIds) { const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue; task.requiresDirection = this.directionOpen(state, task); if (task.status === 'paused' && !task.requiresDirection && !task.pausedByFounder) { task.status = this.data.pausedFrom[id] ?? 'queued'; delete this.data.pausedFrom[id]; } if (!task.requiresDirection) task.missionRevision = state.company.missionRevision; task.updatedAt = this.time(); }
+            for (const id of decision.taskIds) { const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue; task.requiresDirection = this.directionOpen(state, task); if (task.status === 'paused' && !task.requiresDirection && !task.pausedByFounder) { task.status = this.pausedStatus(id); delete this.data.pausedFrom[id]; } if (!task.requiresDirection) task.missionRevision = state.company.missionRevision; task.updatedAt = this.time(); }
             this.release(state); this.activity(state, 'Direction shared with the team', `${decision.title}: ${decision.answer}`, decision.departmentId); break;
           }
           case 'create_task': {
@@ -325,7 +327,11 @@ export class WorkspaceEngine {
                 this.data.unstartedTaskIds = this.data.unstartedTaskIds?.filter((id) => id !== task.id);
                 task.status = 'queued'; break;
               case 'pause': if (!['proposed', 'queued', 'running', 'waiting'].includes(task.status)) throw new ActionError('This task cannot be paused.', 409); this.data.pausedFrom[task.id] = task.status === 'running' ? 'queued' : task.status; this.abortTask(task.id); task.status = 'paused'; task.pausedByFounder = true; break;
-              case 'resume': if (task.status !== 'paused') throw new ActionError('Only a paused task can be resumed.', 409); if (task.requiresDirection) throw new ActionError('Answer the shared direction decision first.', 409); if (state.mode === 'live' && !this.taskMatchesRepo(state, task)) throw new ActionError('Reconnect this task’s repository before resuming it.', 409); task.status = this.dependenciesDone(state, task) ? (this.data.pausedFrom[task.id] ?? 'queued') : 'waiting'; delete this.data.pausedFrom[task.id]; delete task.pausedByFounder; this.release(state); state.runtime.error = null; break;
+              case 'resume': {
+                if (task.status !== 'paused') throw new ActionError('Only a paused task can be resumed.', 409); if (task.requiresDirection) throw new ActionError('Answer the shared direction decision first.', 409); if (state.mode === 'live' && !this.taskMatchesRepo(state, task)) throw new ActionError('Reconnect this task’s repository before resuming it.', 409);
+                // 'proposed' never runs on its own and Start checks prerequisites, so it is restored even if one was reopened while paused (for example a held handoff).
+                const from = this.pausedStatus(task.id); task.status = from === 'proposed' || this.dependenciesDone(state, task) ? from : 'waiting'; delete this.data.pausedFrom[task.id]; delete task.pausedByFounder; this.release(state); state.runtime.error = null; break;
+              }
               case 'dismiss': if (['done', 'dismissed'].includes(task.status)) throw new ActionError('This task is already closed.', 409); this.abortTask(task.id); task.status = 'dismissed'; delete task.pausedByFounder; for (const [key, id] of Object.entries(this.data.findingTaskIds)) if (id === task.id && !this.data.dismissedFindingKeys.includes(key)) this.data.dismissedFindingKeys.push(key); break;
             }
             task.updatedAt = this.time(); this.activity(state, `Task ${action.action === 'accept' ? 'accepted' : action.action === 'dismiss' ? 'dismissed' : action.action === 'pause' ? 'paused' : action.action === 'resume' ? 'resumed' : 'queued'}`, task.title, task.departmentId); break;
