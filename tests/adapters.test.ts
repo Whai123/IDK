@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
@@ -225,6 +225,24 @@ test('time and output limits are failures even when a native process reports exi
       assert.ok(result.workspacePath);
     }
   } finally { await cleanup(path, result); }
+});
+
+test('a worktree created under a symlinked tmpdir() is recorded by the canonical path a successor records for it', async () => {
+  const path = await repository(true);
+  const real = await mkdtemp(join(tmpdir(), 'startup-adapter-tmpdir-')), alias = `${real}-link`; await symlink(real, alias);
+  const previous = process.env.TMPDIR; process.env.TMPDIR = alias;
+  let result: ProviderTaskResult | undefined;
+  try {
+    const runner = providerRunner(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+    result = await runProviderTask(input(path, runner));
+    assert.equal(dirname(dirname(result.workspacePath ?? '')), await realpath(real), result.workspacePath);
+    const successor = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: result.workspacePath });
+    assert.equal(successor.exitCode, 0);
+    assert.equal(successor.workspacePath, result.workspacePath, 'one worktree has one recorded spelling');
+  } finally {
+    if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+    await cleanup(path, result); await rm(alias, { force: true }); await rm(real, { recursive: true, force: true });
+  }
 });
 
 test('accepted predecessor content reaches the next role in a validated retained worktree', async () => {

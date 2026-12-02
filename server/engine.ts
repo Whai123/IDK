@@ -6,7 +6,7 @@ import { appendCheckpoint, createCheckpoint, HISTORY_RETAINED_LIMIT, WorkspaceSt
 import type { PersistedWorkspace } from './store.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
-import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
+import { HANDOFF_WORKTREE, worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
@@ -23,9 +23,8 @@ export class ActionError extends Error { constructor(message: string, readonly s
 const departmentIds = new Set(departments.map((department) => department.id));
 const providers = new Set<string>(PROVIDER_IDS);
 const terminal = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
-// Option ids of the "Choose a coherent worktree handoff" decision. A chosen worktree is recorded as the task's handoffWorkspacePath.
+// Option ids of the "Choose a coherent worktree handoff" decision (HANDOFF_WORKTREE is shared with worktree removal). A chosen worktree is recorded as the task's handoffWorkspacePath.
 const HANDOFF_HOLD = 'handoff:hold';
-const HANDOFF_WORKTREE = 'handoff:worktree:';
 // Every server start re-checks providers, which changes their checkedAt, and re-arms the inspection schedule that close() cleared.
 // Neither alone is a workspace change worth a checkpoint; every action that changes the schedule also changes config, lastCycleAt or error.
 function checkpointView(state: WorkspaceState): string { return JSON.stringify({ ...state, providers: state.providers?.map(({ checkedAt: _checkedAt, ...provider }) => provider), runtime: { ...state.runtime, nextCycleAt: null } }); }
@@ -115,6 +114,9 @@ export class WorkspaceEngine {
       if (!engine.data.history?.[mode]?.checkpoints.length) engine.record(mode, 'baseline', 'Checkpoint recording started', 'The current saved state was captured when this server opened. No earlier company history has been reconstructed.', ['This baseline records the state available at load time; seeded sample statuses are illustrative, not past executions. Older tasks may have inferred stage labels.']);
     }
     const live = engine.data.live;
+    // Providers record canonical worktree paths. Older saves can hold another spelling of the same worktree (a symlinked tmpdir(), such as /var
+    // on macOS), and the UI compares recorded paths as strings, so existing paths are canonicalized here. A missing path is kept as recorded.
+    for (const task of live.tasks) for (const key of ['workspacePath', 'handoffWorkspacePath'] as const) { const path = task[key]; if (path) task[key] = await realpath(path).catch(() => path); }
     const running = live.tasks.filter((task) => task.status === 'running');
     if (running.length) {
       for (const task of running) { task.status = 'paused'; task.updatedAt = engine.time(); engine.data.pausedFrom[task.id] = 'queued'; }
@@ -157,7 +159,7 @@ export class WorkspaceEngine {
     this.unsaved.clear();
     this.persisted = { demo: structuredClone(this.data.demo), live: structuredClone(this.data.live) };
   }
-  // Saves a provider job's change. A failed save keeps the in-memory change (a provider run cannot be undone), reports it with
+  // Saves a provider job's change (or a worktree removal). A failed save keeps the in-memory change (a provider run cannot be undone), reports it with
   // the live error until a later save succeeds and logs it instead of rejecting, so the caller still emits and the job slot is released.
   private async persistJob(kind: string, title: string, detail: string, change: string): Promise<void> {
     try { await this.persist(kind, title, detail); }
@@ -264,6 +266,8 @@ export class WorkspaceEngine {
       if (this.closed) throw new ActionError('The workspace is shutting down.', 503);
       const before = structuredClone(this.data);
       let notice: string | undefined;
+      // Set once an action has made a change outside the workspace that cannot be undone (Git removed a worktree), naming that change.
+      let irreversible: string | undefined;
       try {
         let state = this.data[this.data.activeMode];
         switch (action.type) {
@@ -344,9 +348,18 @@ export class WorkspaceEngine {
             if (this.job) throw new ActionError('A provider job is running. Wait for it to finish, or pause it, before removing a worktree.', 409);
             if (!state.company.repoPath) throw new ActionError('Connect the repository before removing a task worktree.', 409);
             const removal = await this.adapters.removeWorktree({ repoPath: state.company.repoPath, workspacePath: path! });
+            irreversible = 'The worktree removal';
             delete task.workspacePath; if (task.handoffWorkspacePath && aliases.has(task.handoffWorkspacePath)) delete task.handoffWorkspacePath;
             task.evidence.push({ id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this task's retained worktree with git worktree remove --force: ${removal.workspacePath}\n${removal.removedDirectory ? `Its empty temporary directory was removed: ${removal.removedDirectory}` : 'No enclosing directory was removed.'}\n${removal.pruned ? 'git worktree prune then cleared stale worktree registrations.' : 'git worktree prune did not complete; stale registrations may remain.'}\nChanges that existed only in this worktree, including untracked files, are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
             task.updatedAt = this.time();
+            // Any other task that records this worktree is dismissed (others block removal). Clear those records too, so none points at the deleted directory.
+            for (const item of state.tasks) {
+              if (item === task || ![item.workspacePath, item.handoffWorkspacePath].some((value) => !!value && aliases.has(value))) continue;
+              if (item.workspacePath && aliases.has(item.workspacePath)) delete item.workspacePath;
+              if (item.handoffWorkspacePath && aliases.has(item.handoffWorkspacePath)) delete item.handoffWorkspacePath;
+              item.evidence.push({ id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this shared retained worktree through “${task.title}”: ${removal.workspacePath}\nThis task's record of it was cleared. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
+              item.updatedAt = this.time();
+            }
             this.activity(state, 'Retained worktree removed', `${task.title}. The founder removed its retained worktree; unmerged changes in it are gone. Recorded reports and evidence remain.`, task.departmentId);
             notice = 'Retained worktree removed. Recorded reports and evidence remain in the workbench.'; break;
           }
@@ -394,7 +407,11 @@ export class WorkspaceEngine {
         this.refresh(state); if (state !== this.data.live) this.refresh(this.data.live);
         const titles: Record<WorkspaceAction['type'], string> = { set_mission: 'Mission revised', rename_company: 'Company renamed', connect_repo: 'Repository connected and inspected', set_mode: 'Workspace mode selected', reset_demo: 'Sample replay reset', set_config: 'Runtime configuration changed', resolve_decision: 'Founder direction recorded', task_action: 'Task state changed', create_task: 'Work proposed', set_task_preview: 'HTML preview updated', remove_worktree: 'Retained worktree removed', send_message: 'Founder message recorded', update_agent: 'Team role updated', add_agent: 'Team role added', inspect_repo: 'Repository inspected', run_demo_cycle: 'Sample replay advanced', import_template: 'Team template imported' };
         const latest = state.activity[0]; const fresh = latest && latest.id !== before[state.mode].activity[0]?.id;
-        await this.persist(action.type, titles[action.type], fresh ? latest.detail : notice ?? `Saved ${action.type.replaceAll('_', ' ')}; no past activity was reconstructed.`, action.type === 'reset_demo' ? ['demo'] : []); this.emit(); this.pump();
+        const detail = fresh ? latest.detail : notice ?? `Saved ${action.type.replaceAll('_', ' ')}; no past activity was reconstructed.`;
+        // After an irreversible change, a failed save must not restore records of what no longer exists: keep the change in memory and report it, as for a provider job.
+        if (irreversible) { await this.persistJob(action.type, titles[action.type], detail, irreversible); if (this.unsaved.size) notice = `${notice ?? ''} The change could not be saved; it is kept until a later save succeeds.`.trim(); }
+        else await this.persist(action.type, titles[action.type], detail, action.type === 'reset_demo' ? ['demo'] : []);
+        this.emit(); this.pump();
         return { state: this.getState(), ...(notice ? { notice } : {}) };
       } catch (error) { this.data = before; throw error; }
     });

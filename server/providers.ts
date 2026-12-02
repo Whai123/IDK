@@ -303,7 +303,8 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       workspacePath = candidateWorkspace;
       records.push(evidence('Inherited accepted task workspace', `Continuing in ${workspacePath}. Changes include accepted predecessor work or a direction-resolved continuation; final diff is cumulative against HEAD. No changes are merged into the original checkout.`, 'command'));
     } else {
-      const directory = await mkdtemp(join(tmpdir(), 'startup-team-task-'));
+      // Record the canonical path, as for an inherited worktree, so one worktree has one spelling even when tmpdir() is a symlink (/var on macOS).
+      const directory = await realpath(await mkdtemp(join(tmpdir(), 'startup-team-task-')));
       const createdWorkspace: string = join(directory, 'workspace');
       const added = await runner('git', ['-c', 'core.hooksPath=' + join(directory, 'disabled-hooks'), 'worktree', 'add', '--detach', createdWorkspace, 'HEAD'], gitOptions);
       if (added.exitCode !== 0) return failure('Git could not create an isolated worktree. Check worktree permissions and repository configuration.');

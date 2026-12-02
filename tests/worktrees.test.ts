@@ -9,7 +9,7 @@ import type { CommandRunner } from '../server/providers.ts';
 import { createState } from '../server/seed.ts';
 import { removeTaskWorktree } from '../server/worktrees.ts';
 import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
-import type { Task } from '../src/lib/types.ts';
+import type { Decision, Task } from '../src/lib/types.ts';
 
 const exists = (path: string) => access(path).then(() => true, () => false);
 function status(expected: number) { return (error: unknown) => error instanceof ArtifactError && error.status === expected; }
@@ -108,4 +108,17 @@ test('the UI shows worktree removal only for live tasks the server would accept'
   owner.status = 'paused'; assert.equal(worktreeRemovalBlocker(state, owner), null);
   state.tasks[3].status = 'running'; assert.match(worktreeRemovalBlocker(state, owner) ?? '', /provider job/);
   state.tasks[3].status = 'review'; state.mode = 'demo'; assert.match(worktreeRemovalBlocker(state, owner) ?? '', /[Ss]ample/);
+  state.mode = 'live';
+  // A delivery handoff that has yet to inherit the worktree can start only while it exists; a done or dismissed one cannot start again.
+  const verify = item('verify', { status: 'queued', dependsOn: ['owner'], handoff: 'delivery' }); state.tasks.push(verify);
+  assert.match(worktreeRemovalBlocker(state, owner) ?? '', /Task <verify>/);
+  for (const closed of ['done', 'dismissed'] as const) { verify.status = closed; assert.equal(worktreeRemovalBlocker(state, owner), null); }
+  // An open handoff decision that offers this worktree, through this task or another task that records it, blocks for the tasks it asks about.
+  const combined = item('combined', { status: 'waiting', dependsOn: ['owner', 'alone'] }); state.tasks.push(combined);
+  const decision: Decision = { id: 'handoff', title: 'Choose a coherent worktree handoff', context: 'Fixture.', departmentId: 'engineering', options: [{ id: 'handoff:worktree:alone', label: 'Alone', description: '' }, { id: 'handoff:hold', label: 'Hold', description: '' }], recommendationId: null, taskIds: ['combined'], status: 'open', answer: null, source: 'founder', createdAt: '2026-01-01T00:00:00Z', answeredAt: null };
+  state.decisions = [decision];
+  assert.equal(worktreeRemovalBlocker(state, owner), null, 'a decision that offers a different worktree does not block');
+  assert.match(worktreeRemovalBlocker(state, state.tasks[4]) ?? '', /Task <combined>/);
+  decision.options[0].id = 'handoff:worktree:qa'; assert.match(worktreeRemovalBlocker(state, owner) ?? '', /Task <combined>/, 'qa is dismissed but still records the shared worktree the decision offers');
+  decision.status = 'resolved'; assert.equal(worktreeRemovalBlocker(state, owner), null);
 });
