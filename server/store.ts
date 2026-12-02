@@ -21,7 +21,7 @@ export const HISTORY_BYTE_LIMIT = 8 * 1024 * 1024;
 const CHECKPOINT_BYTE_LIMIT = 1024 * 1024;
 const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value), 'utf8');
 
-/** Historical snippets are deliberately bounded. The current workspace is never clipped. */
+/** Historical snippets are deliberately bounded, more tightly than the current workspace, whose artifacts and messages the engine caps (ARTIFACT_RETAINED_CHARS, MESSAGES_RETAINED_LIMIT in engine.ts). */
 export function createCheckpoint(state: WorkspaceState, entry: HistoryEntry): HistoryCheckpoint {
   const snapshot = structuredClone(state), limitations = [...entry.limitations];
   const clipped = new Set<string>();

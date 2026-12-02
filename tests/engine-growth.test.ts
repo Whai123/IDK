@@ -66,7 +66,7 @@ test('artifact clipping never starts the retained output inside a surrogate pair
   assert.equal(count, cut + 1); assert.equal(body, full.slice(cut + 1)); assert.ok(body.startsWith('😀'));
 });
 
-test('founder messages keep the most recent 500, trimming an oversized saved conversation on the next message', async (t) => {
+test('founder messages keep the most recent 500, dropping the oldest of an oversized saved conversation first', async (t) => {
   const fx = await fixture(t);
   const engine = await reopen(fx, (saved) => { saved.live.messages = Array.from({ length: 700 }, (_, index) => message(`old-${index}`)); });
   try {
@@ -76,6 +76,36 @@ test('founder messages keep the most recent 500, trimming an oversized saved con
     assert.equal(messages[0].id, 'old-201', 'the oldest messages are dropped first');
     assert.equal(messages.at(-1)?.text, 'Newest direction.');
     assert.equal((await fx.store.load()).live.messages.length, MESSAGES_RETAINED_LIMIT, 'the bounded conversation is what is saved');
+  } finally { await engine.close(); }
+});
+
+test('an oversized saved workspace is bounded when it opens, including accepted artifacts that no job appends to again', async (t) => {
+  const done = `${'Accepted early output. '.repeat(130_000)}Accepted tail.`, review = `${'Review early output. '.repeat(150_000)}Review tail.`;
+  const fx = await fixture(t);
+  const engine = await reopen(fx, (saved) => {
+    saved.live.tasks = [task('done', { status: 'done', artifact: done }), task('review', { status: 'review', artifact: review })];
+    saved.live.messages = Array.from({ length: 5000 }, (_, index) => message(`old-${index}`));
+    saved.demo.messages = Array.from({ length: 600 }, (_, index) => ({ ...message(`demo-${index}`), source: 'sample' as const }));
+  });
+  try {
+    await engine.dispatch({ type: 'rename_company', name: 'Renamed Co' });
+    await engine.dispatch({ type: 'task_action', taskId: 'review', action: 'accept' });
+    await engine.dispatch({ type: 'set_config', config: { paused: true } });
+    const check = (state: { tasks: { id: string; artifact: string }[]; messages: Message[] }, where: string): void => {
+      for (const [id, original, tail] of [['done', done, 'Accepted tail.'], ['review', review, 'Review tail.']] as const) {
+        const { count, body } = clipped(state.tasks.find((item) => item.id === id)!.artifact);
+        assert.equal(count, original.length - ARTIFACT_RETAINED_CHARS, `${where}: the ${id} artifact's marker counts the clipped characters`);
+        assert.equal(body, original.slice(-ARTIFACT_RETAINED_CHARS), `${where}: the ${id} artifact keeps its most recent output`); assert.ok(body.endsWith(tail));
+      }
+      assert.equal(state.messages.length, MESSAGES_RETAINED_LIMIT, `${where}: the conversation is capped`);
+      assert.equal(state.messages[0].id, `old-${5000 - MESSAGES_RETAINED_LIMIT}`, `${where}: the oldest messages are dropped`); assert.equal(state.messages.at(-1)!.id, 'old-4999');
+    };
+    const current = engine.getState();
+    assert.equal(current.company.name, 'Renamed Co'); assert.equal(current.tasks.find((item) => item.id === 'review')!.status, 'done');
+    check(current, 'current state');
+    const saved = await fx.store.load();
+    check(saved.live, 'saved workspace');
+    assert.equal(saved.demo.messages.length, MESSAGES_RETAINED_LIMIT, 'the sample replay conversation is capped too'); assert.equal(saved.demo.messages[0].id, 'demo-100');
   } finally { await engine.close(); }
 });
 

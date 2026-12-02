@@ -30,13 +30,15 @@ const HANDOFF_HOLD = 'handoff:hold';
 export const ARTIFACT_RETAINED_CHARS = 1_000_000;
 export const MESSAGES_RETAINED_LIMIT = 500;
 const CLIPPED_ARTIFACT = /^\[Earlier output clipped: (\d+) earlier characters were removed to keep this record bounded; the most recent output follows\. Retained worktrees and evidence are not affected\.\]\n\n/;
-// Keeps the most recent ARTIFACT_RETAINED_CHARS characters of an artifact behind one marker. The marker's count includes characters clipped earlier, and an oversized artifact saved by an older version is clipped the next time output is appended.
+// Keeps the most recent ARTIFACT_RETAINED_CHARS characters of an artifact behind one marker. The marker's count includes characters clipped earlier.
 function boundArtifact(artifact: string): string {
   const marker = CLIPPED_ARTIFACT.exec(artifact), text = marker ? artifact.slice(marker[0].length) : artifact;
   if (text.length <= ARTIFACT_RETAINED_CHARS) return artifact;
   let start = text.length - ARTIFACT_RETAINED_CHARS; const code = text.charCodeAt(start); if (code >= 0xdc00 && code <= 0xdfff) start++; // never start inside a surrogate pair
   return `[Earlier output clipped: ${(marker ? Number(marker[1]) : 0) + start} earlier characters were removed to keep this record bounded; the most recent output follows. Retained worktrees and evidence are not affected.]\n\n${text.slice(start)}`;
 }
+// Appends bound what they add. This bounds existing artifacts and the conversation, as an older version may have saved them, when the workspace opens; open always saves.
+function boundState(state: WorkspaceState): void { for (const task of state.tasks) task.artifact = boundArtifact(task.artifact); state.messages = state.messages.slice(-MESSAGES_RETAINED_LIMIT); }
 // Every server start re-checks providers, which changes their checkedAt, and re-arms the inspection schedule that close() cleared.
 // Neither alone is a workspace change worth a checkpoint; every action that changes the schedule also changes config, lastCycleAt or error.
 function checkpointView(state: WorkspaceState): string { return JSON.stringify({ ...state, providers: state.providers?.map(({ checkedAt: _checkedAt, ...provider }) => provider), runtime: { ...state.runtime, nextCycleAt: null } }); }
@@ -130,6 +132,7 @@ export class WorkspaceEngine {
       const state = engine.data[mode];
       for (const task of state.tasks) task.stage ??= inferTaskStage(task, state.agents.find((agent) => agent.id === task.agentId)?.role);
       if (!engine.data.history?.[mode]?.checkpoints.length) engine.record(mode, 'baseline', 'Checkpoint recording started', 'The current saved state was captured when this server opened. No earlier company history has been reconstructed.', ['This baseline records the state available at load time; seeded sample statuses are illustrative, not past executions. Older tasks may have inferred stage labels.']);
+      boundState(state);
     }
     const live = engine.data.live;
     // Providers record canonical worktree paths. Older saves can hold another spelling of the same worktree (a symlinked tmpdir(), such as /var
