@@ -599,6 +599,7 @@ function swapAroundPreview(markup: string): boolean {
 function render(): void {
   const focused = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
   const focusId = focused?.id;
+  const focusInDialog = !!focused?.closest('dialog');
   let selection: [number | null, number | null] | null = null;
   try { if (focused && 'selectionStart' in focused) selection = [focused.selectionStart, focused.selectionEnd]; } catch { /* Numeric controls do not support selection. */ }
   const scroll = new Map(Array.from(app.querySelectorAll<HTMLElement>('[data-scroll]')).map(el => [el.dataset.scroll!, { top: el.scrollTop, left: el.scrollLeft }]));
@@ -610,7 +611,8 @@ function render(): void {
   if (view === 'office') { reconcileOfficeSelection(); officeHost?.remove(); }
   else if (officeHost || officeController) disposeOffice();
   const markup = `<div class="app-shell">${sidebar()}${navOpen ? '<button class="nav-overlay" aria-label="Close navigation" data-action="toggle-nav"></button>' : ''}<div class="main-shell">${topbar()}${replayBanner()}<main class="content ${view === 'office' ? 'office-content' : ''}" data-scroll="main">${view === 'office' ? officeView() : view === 'mission' ? missionView() : view === 'timeline' ? timelineView() : view === 'team' ? teamView() : view === 'settings' ? settingsView() : overview()}<footer class="workspace-footer"><span>${icon('layers')}Startup Workspace</span><span>${state.mode === 'demo' ? 'Sample data · no real agent activity' : 'Local project · evidence stays with the work'}</span></footer></main></div></div>${modalMarkup()}${notice ? `<div class="toast ${notice.error ? 'toast-error' : ''}" role="${notice.error ? 'alert' : 'status'}">${icon(notice.error ? 'alert' : 'check')}<span>${esc(notice.text)}</span><button class="icon-button" data-action="dismiss-notice" aria-label="Dismiss notification">${icon('close')}</button></div>` : ''}${busy ? '<div class="busy-indicator" role="status" aria-label="Saving workspace"></div>' : ''}`;
-  if (!swapAroundPreview(markup)) app.innerHTML = markup;
+  const kept = swapAroundPreview(markup);
+  if (!kept) app.innerHTML = markup;
   if (replaying()) {
     app.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>('form input, form textarea, form select, form button, [data-edit-agent], [data-action=edit-mission], [data-action=add-agent], [data-action=import-template], [data-action=create-task], [data-action=inspect-repo], [data-preview-remove]').forEach(el => { el.disabled = true; });
   }
@@ -632,6 +634,8 @@ function render(): void {
       if (selection) try { next.setSelectionRange(selection[0], selection[1]); } catch { /* Not a text control. */ }
     }
   }
+  // A kept dialog is not re-shown, so when the focused control was replaced and cannot be restored (no id, or disabled while busy), focus goes where showModal() would put it.
+  if (kept && focusInDialog && dialog && !dialog.contains(document.activeElement)) dialog.querySelector<HTMLElement>('[data-action=close-modal]')?.focus({ preventScroll: true });
 }
 
 function openModal(next: Modal): void {

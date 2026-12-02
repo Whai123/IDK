@@ -520,6 +520,7 @@ test('workspace updates re-render around an open preview without reloading it', 
   // Unrelated workspace changes must reach the rest of the UI while the preview keeps its in-page state.
   await act(request, { type: 'resolve_decision', decisionId: decision.id, optionId: decision.options[0].id });
   await expect(decisionCard).toHaveCount(0);
+  expect(await page.evaluate(() => document.activeElement?.getAttribute('data-testid'))).toBe('task-app-preview');
   await act(request, { type: 'send_message', text: 'Keep the preview open while the team keeps working.' });
   await act(request, { type: 'task_action', taskId: task.id, action: 'accept' });
   await expect(dialog.locator('.workbench-meta .status-label')).toHaveText('Accepted');
@@ -533,4 +534,34 @@ test('workspace updates re-render around an open preview without reloading it', 
   await act(request, { type: 'set_task_preview', taskId: task.id, html: '<!doctype html><h1>Replaced preview</h1>' });
   await expect(preview.getByRole('heading', { name: 'Replaced preview', exact: true })).toBeVisible();
   await expect(preview.locator('#count')).toHaveCount(0);
+});
+
+test('keyboard focus stays in the workbench when an update keeps the preview', async ({ page, request }) => {
+  const snapshot = await state(request);
+  const task = snapshot.tasks.find(item => item.status === 'review')!;
+  const decision = snapshot.decisions.find(item => item.status === 'open')!;
+  expect(task).toBeDefined();
+  expect(decision).toBeDefined();
+  await act(request, { type: 'set_task_preview', taskId: task.id, html: '<!doctype html><h1>Focus preview</h1>' });
+  await page.goto('/');
+  await page.getByTestId('task-card').filter({ hasText: task.title }).getByRole('button', { name: 'View evidence', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('tab', { name: 'App preview', exact: true }).click();
+  const iframe = dialog.getByTestId('task-app-preview');
+  await expect(iframe).toBeVisible();
+  const originalFrame = await iframe.elementHandle();
+  const focusInDialog = () => page.evaluate(() => document.querySelector('dialog')!.contains(document.activeElement));
+  // The summary has no id to restore, so an update that replaces it must still leave focus in the open dialog.
+  await dialog.locator('summary').filter({ hasText: 'Edit attached HTML' }).focus();
+  await act(request, { type: 'resolve_decision', decisionId: decision.id, optionId: decision.options[0].id });
+  await expect(page.getByTestId('decision-card').filter({ hasText: decision.title })).toHaveCount(0);
+  expect(await focusInDialog()).toBe(true);
+  await expect(dialog.getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused();
+  // The busy render disables the focused action, so focus cannot follow it by id.
+  await dialog.getByRole('button', { name: 'Accept delivery', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.locator('.workbench-meta .status-label')).toHaveText('Accepted');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  expect(await originalFrame!.evaluate(element => element === document.querySelector('[data-testid="task-app-preview"]'))).toBe(true);
+  expect(await focusInDialog()).toBe(true);
 });
