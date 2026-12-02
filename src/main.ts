@@ -570,6 +570,32 @@ function modalMarkup(): string {
   return `<dialog class="workspace-dialog ${modal.kind === 'conversation' ? 'chat-drawer' : modal.kind === 'task' ? 'task-workbench' : ''}" aria-labelledby="dialog-title">${body}</dialog>`;
 }
 
+// An iframe reloads whenever it leaves the document, so an unchanged preview (same src) and its ancestors stay connected while everything around them is replaced.
+function swapAroundPreview(markup: string): boolean {
+  const frame = app.querySelector<HTMLIFrameElement>('iframe[data-testid=task-app-preview]');
+  if (!frame) return false;
+  const next = document.createElement('template');
+  next.innerHTML = markup;
+  const slot = next.content.querySelector('iframe[data-testid=task-app-preview]');
+  if (!slot || slot.getAttribute('src') !== frame.getAttribute('src')) return false;
+  // Only graft when the new markup nests the iframe under the same chain of elements.
+  let current: Element | null = frame, fresh: Element | null = slot;
+  for (; current && current !== app; current = current.parentElement, fresh = fresh?.parentElement ?? null) if (current.tagName !== fresh?.tagName) return false;
+  if (fresh) return false;
+  for (let child: Element = frame, replacement: Element = slot; child !== app; child = child.parentElement!, replacement = replacement.parentElement!) {
+    const parent = child.parentElement!, source = replacement.parentNode!, siblings = Array.from(source.childNodes), index = siblings.indexOf(replacement);
+    Array.from(parent.childNodes).forEach(node => { if (node !== child) node.remove(); });
+    child.before(...siblings.slice(0, index));
+    child.after(...siblings.slice(index + 1));
+    // Keep `open` so the persisted dialog stays modal.
+    if (source instanceof Element) {
+      Array.from(parent.attributes).forEach(({ name }) => { if (name !== 'open' && !source.hasAttribute(name)) parent.removeAttribute(name); });
+      Array.from(source.attributes).forEach(attribute => parent.setAttribute(attribute.name, attribute.value));
+    }
+  }
+  return true;
+}
+
 function render(): void {
   const focused = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
   const focusId = focused?.id;
@@ -583,14 +609,16 @@ function render(): void {
   // Detach before replacing the shell so the canvas, camera, and scene listeners survive updates.
   if (view === 'office') { reconcileOfficeSelection(); officeHost?.remove(); }
   else if (officeHost || officeController) disposeOffice();
-  app.innerHTML = `<div class="app-shell">${sidebar()}${navOpen ? '<button class="nav-overlay" aria-label="Close navigation" data-action="toggle-nav"></button>' : ''}<div class="main-shell">${topbar()}${replayBanner()}<main class="content ${view === 'office' ? 'office-content' : ''}" data-scroll="main">${view === 'office' ? officeView() : view === 'mission' ? missionView() : view === 'timeline' ? timelineView() : view === 'team' ? teamView() : view === 'settings' ? settingsView() : overview()}<footer class="workspace-footer"><span>${icon('layers')}Startup Workspace</span><span>${state.mode === 'demo' ? 'Sample data · no real agent activity' : 'Local project · evidence stays with the work'}</span></footer></main></div></div>${modalMarkup()}${notice ? `<div class="toast ${notice.error ? 'toast-error' : ''}" role="${notice.error ? 'alert' : 'status'}">${icon(notice.error ? 'alert' : 'check')}<span>${esc(notice.text)}</span><button class="icon-button" data-action="dismiss-notice" aria-label="Dismiss notification">${icon('close')}</button></div>` : ''}${busy ? '<div class="busy-indicator" role="status" aria-label="Saving workspace"></div>' : ''}`;
+  const markup = `<div class="app-shell">${sidebar()}${navOpen ? '<button class="nav-overlay" aria-label="Close navigation" data-action="toggle-nav"></button>' : ''}<div class="main-shell">${topbar()}${replayBanner()}<main class="content ${view === 'office' ? 'office-content' : ''}" data-scroll="main">${view === 'office' ? officeView() : view === 'mission' ? missionView() : view === 'timeline' ? timelineView() : view === 'team' ? teamView() : view === 'settings' ? settingsView() : overview()}<footer class="workspace-footer"><span>${icon('layers')}Startup Workspace</span><span>${state.mode === 'demo' ? 'Sample data · no real agent activity' : 'Local project · evidence stays with the work'}</span></footer></main></div></div>${modalMarkup()}${notice ? `<div class="toast ${notice.error ? 'toast-error' : ''}" role="${notice.error ? 'alert' : 'status'}">${icon(notice.error ? 'alert' : 'check')}<span>${esc(notice.text)}</span><button class="icon-button" data-action="dismiss-notice" aria-label="Dismiss notification">${icon('close')}</button></div>` : ''}${busy ? '<div class="busy-indicator" role="status" aria-label="Saving workspace"></div>' : ''}`;
+  if (!swapAroundPreview(markup)) app.innerHTML = markup;
   if (replaying()) {
     app.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>('form input, form textarea, form select, form button, [data-edit-agent], [data-action=edit-mission], [data-action=add-agent], [data-action=import-template], [data-action=create-task], [data-action=inspect-repo], [data-preview-remove]').forEach(el => { el.disabled = true; });
   }
   if (view === 'office') mountOffice();
   app.querySelectorAll<HTMLButtonElement>('button:not([id])').forEach((button, index) => { button.id = 'workspace-control-' + index; });
   const dialog = app.querySelector<HTMLDialogElement>('dialog');
-  if (dialog) {
+  // A dialog kept around a live preview is already open and wired.
+  if (dialog && !dialog.open) {
     dialog.showModal();
     dialog.addEventListener('cancel', event => { event.preventDefault(); closeModal(); });
     dialog.addEventListener('click', event => { if (event.target === dialog) { const r = dialog.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) closeModal(); } });
@@ -842,17 +870,15 @@ window.addEventListener('pagehide', disposeOffice);
 window.addEventListener('pageshow', event => { if (event.persisted && view === 'office') render(); });
 
 const stream = new EventSource('/api/events');
-stream.addEventListener('open', () => { connection = 'connected'; if (!app.querySelector('iframe[data-testid=task-app-preview]')) render(); });
-stream.addEventListener('error', () => { connection = 'reconnecting'; if (!app.querySelector('iframe[data-testid=task-app-preview]')) render(); });
+// Every update re-renders; render() keeps an unchanged preview iframe live.
+stream.addEventListener('open', () => { connection = 'connected'; render(); });
+stream.addEventListener('error', () => { connection = 'reconnecting'; render(); });
 stream.addEventListener('state', event => {
   try {
-    const oldTask = modal?.kind === 'task' ? state?.tasks.find(task => task.id === (modal as { id: string }).id) : undefined;
     liveState = assertState(JSON.parse((event as MessageEvent<string>).data));
     if (!checkpoint) state = liveState;
     loadError = '';
     if (checkpoint) return;
-    const currentTask = oldTask ? state!.tasks.find(task => task.id === oldTask.id) : undefined;
-    if (workbenchTab === 'preview' && app.querySelector('iframe[data-testid=task-app-preview]') && currentTask && oldTask && currentTask.preview?.html === oldTask.preview?.html && currentTask.preview?.updatedAt === oldTask.preview?.updatedAt) return;
     render();
   } catch { toast('A workspace update could not be read. Refresh to reconnect.', true); }
 });

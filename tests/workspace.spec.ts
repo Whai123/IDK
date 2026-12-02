@@ -496,3 +496,41 @@ test('form controls accept only what the server accepts and provider labels come
   await expect(dialog.getByLabel('Task title', { exact: true })).toHaveAttribute('maxlength', String(LIMITS.taskTitleChars));
   await expect(dialog.getByLabel('Task description', { exact: true })).toHaveAttribute('maxlength', String(LIMITS.taskDescriptionChars));
 });
+
+test('workspace updates re-render around an open preview without reloading it', async ({ page, request }) => {
+  const snapshot = await state(request);
+  const task = snapshot.tasks.find(item => item.status === 'review')!;
+  const decision = snapshot.decisions.find(item => item.status === 'open')!;
+  expect(task).toBeDefined();
+  expect(decision).toBeDefined();
+  const html = '<!doctype html><html><body><h1>Stateful preview</h1><button id="increment">Count clicks</button><output id="count">0</output><script>let clicks=0;document.getElementById("increment").addEventListener("click",()=>{document.getElementById("count").textContent=String(++clicks)});document.documentElement.dataset.previewReady="true";</script></body></html>';
+  await act(request, { type: 'set_task_preview', taskId: task.id, html });
+  await page.goto('/');
+  await page.getByTestId('task-card').filter({ hasText: task.title }).getByRole('button', { name: 'View evidence', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('tab', { name: 'App preview', exact: true }).click();
+  const iframe = dialog.getByTestId('task-app-preview');
+  const preview = page.frameLocator('iframe[title="Isolated app preview"]');
+  await expect(preview.locator('html')).toHaveAttribute('data-preview-ready', 'true');
+  await preview.getByRole('button', { name: 'Count clicks', exact: true }).click();
+  await expect(preview.locator('#count')).toHaveText('1');
+  const originalFrame = await iframe.elementHandle();
+  const decisionCard = page.getByTestId('decision-card').filter({ hasText: decision.title });
+  await expect(decisionCard).toHaveCount(1);
+  // Unrelated workspace changes must reach the rest of the UI while the preview keeps its in-page state.
+  await act(request, { type: 'resolve_decision', decisionId: decision.id, optionId: decision.options[0].id });
+  await expect(decisionCard).toHaveCount(0);
+  await act(request, { type: 'send_message', text: 'Keep the preview open while the team keeps working.' });
+  await act(request, { type: 'task_action', taskId: task.id, action: 'accept' });
+  await expect(dialog.locator('.workbench-meta .status-label')).toHaveText('Accepted');
+  await expect(dialog.getByRole('button', { name: 'Accept delivery', exact: true })).toHaveCount(0);
+  await expect(preview.locator('#count')).toHaveText('1');
+  await expect(iframe).toHaveCount(1);
+  expect(await originalFrame!.evaluate(element => element === document.querySelector('[data-testid="task-app-preview"]'))).toBe(true);
+  await preview.getByRole('button', { name: 'Count clicks', exact: true }).click();
+  await expect(preview.locator('#count')).toHaveText('2');
+  // Changing the previewed content itself still loads the new document.
+  await act(request, { type: 'set_task_preview', taskId: task.id, html: '<!doctype html><h1>Replaced preview</h1>' });
+  await expect(preview.getByRole('heading', { name: 'Replaced preview', exact: true })).toBeVisible();
+  await expect(preview.locator('#count')).toHaveCount(0);
+});
