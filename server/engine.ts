@@ -26,6 +26,17 @@ const providers = new Set<string>(PROVIDER_IDS);
 const terminal = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
 // Option ids of the "Choose a coherent worktree handoff" decision (HANDOFF_WORKTREE is shared with worktree removal). A chosen worktree is recorded as the task's handoffWorkspacePath.
 const HANDOFF_HOLD = 'handoff:hold';
+// Bounds on the live record, which every dispatch clones and every save rewrites. Retained worktrees, evidence and decisions are not clipped.
+export const ARTIFACT_RETAINED_CHARS = 1_000_000;
+export const MESSAGES_RETAINED_LIMIT = 500;
+const CLIPPED_ARTIFACT = /^\[Earlier output clipped: (\d+) earlier characters were removed to keep this record bounded; the most recent output follows\. Retained worktrees and evidence are not affected\.\]\n\n/;
+// Keeps the most recent ARTIFACT_RETAINED_CHARS characters of an artifact behind one marker. The marker's count includes characters clipped earlier, and an oversized artifact saved by an older version is clipped the next time output is appended.
+function boundArtifact(artifact: string): string {
+  const marker = CLIPPED_ARTIFACT.exec(artifact), text = marker ? artifact.slice(marker[0].length) : artifact;
+  if (text.length <= ARTIFACT_RETAINED_CHARS) return artifact;
+  let start = text.length - ARTIFACT_RETAINED_CHARS; const code = text.charCodeAt(start); if (code >= 0xdc00 && code <= 0xdfff) start++; // never start inside a surrogate pair
+  return `[Earlier output clipped: ${(marker ? Number(marker[1]) : 0) + start} earlier characters were removed to keep this record bounded; the most recent output follows. Retained worktrees and evidence are not affected.]\n\n${text.slice(start)}`;
+}
 // Every server start re-checks providers, which changes their checkedAt, and re-arms the inspection schedule that close() cleared.
 // Neither alone is a workspace change worth a checkpoint; every action that changes the schedule also changes config, lastCycleAt or error.
 function checkpointView(state: WorkspaceState): string { return JSON.stringify({ ...state, providers: state.providers?.map(({ checkedAt: _checkedAt, ...provider }) => provider), runtime: { ...state.runtime, nextCycleAt: null } }); }
@@ -187,7 +198,7 @@ export class WorkspaceEngine {
   private emit(): void { const state = this.getState(); for (const listener of this.listeners) { try { listener(state); } catch { /* A disconnected subscriber cannot fail a saved action. */ } } }
   private locked<T>(operation: () => Promise<T>): Promise<T> { const result = this.queue.then(operation, operation); this.queue = result.catch(() => {}); return result; }
   private activity(state: WorkspaceState, title: string, detail: string, departmentId: DepartmentId | null = null): void { state.activity.unshift({ id: randomUUID(), title, detail, departmentId, source: state.mode === 'demo' ? 'sample' : 'live', createdAt: this.time() }); state.activity = state.activity.slice(0, 250); }
-  private message(state: WorkspaceState, text: string, role: Message['role'] = 'system', author = 'Workspace'): void { state.messages.push({ id: randomUUID(), author, role, text, taskId: null, source: state.mode === 'demo' ? 'sample' : 'live', createdAt: this.time() }); }
+  private message(state: WorkspaceState, text: string, role: Message['role'] = 'system', author = 'Workspace'): void { state.messages.push({ id: randomUUID(), author, role, text, taskId: null, source: state.mode === 'demo' ? 'sample' : 'live', createdAt: this.time() }); state.messages = state.messages.slice(-MESSAGES_RETAINED_LIMIT); }
   private dependenciesDone(state: WorkspaceState, task: Task): boolean {
     return task.dependsOn.every((id) => state.tasks.some((parent) => parent.id === id && (task.handoff === 'delivery' ? ['review', 'done'].includes(parent.status) && !!parent.workspacePath : parent.status === 'done')));
   }
@@ -518,7 +529,7 @@ export class WorkspaceEngine {
         const output = [result.stdout, result.stderr && `STDERR\n${result.stderr}`, error].filter(Boolean).join('\n\n').slice(0, 250000);
         task.evidence.push(...(result.evidence ?? []));
         task.evidence.push({ id: randomUUID(), label: `${input!.provider} job result`, detail: `Exit code: ${result.exitCode ?? 'none'}. ${result.interrupted ? 'Interrupted.' : 'Provider output is not proof that tests passed.'}`, kind: 'command', source: 'agent', recordedAt: this.time() });
-        task.artifact = [task.artifact, output].filter(Boolean).join('\n\n--- Native job output ---\n\n');
+        task.artifact = boundArtifact([task.artifact, output].filter(Boolean).join('\n\n--- Native job output ---\n\n'));
         if (!job.invalidated && task.status === 'running') {
           const successful = result.exitCode === 0 && !result.interrupted && !result.timedOut && !result.truncated && !error;
           if (!successful) task.status = 'failed';
@@ -542,7 +553,7 @@ export class WorkspaceEngine {
     } catch (error) {
       await this.locked(async () => {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId);
-        if (task && !job.invalidated && task.status === 'running') { task.status = 'failed'; task.updatedAt = this.time(); task.artifact = [task.artifact, `Job failed: ${(error as Error).message}`].filter(Boolean).join('\n\n'); }
+        if (task && !job.invalidated && task.status === 'running') { task.status = 'failed'; task.updatedAt = this.time(); task.artifact = boundArtifact([task.artifact, `Job failed: ${(error as Error).message}`].filter(Boolean).join('\n\n')); }
         state.runtime.error = (error as Error).message; this.refresh(state);
         await this.persistJob('provider_error', 'Provider job error recorded', (error as Error).message, 'The error'); this.emit();
       }).catch((failure: unknown) => { console.error('Provider job error could not be recorded:', failure); });
