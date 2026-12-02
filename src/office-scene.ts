@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Agent, DepartmentId, Task, TaskStatus, WorkspaceState } from './lib/types.ts';
 import { providerLabels } from './lib/provider-labels.ts';
+import { describeHandoff } from './mission-map.ts';
 
 export type OfficeSelection = { kind: 'agent' | 'department' | 'task'; id: string };
 export interface OfficeSceneController {
@@ -149,6 +150,13 @@ function fallback(container: HTMLElement): OfficeSceneController {
   return { update: () => {}, focus: () => {}, resetView: () => {}, setMotion: () => {}, dispose: () => element.remove() };
 }
 
+/** Whether the dependency arc from parent into task is blocked, and why, by the mission view's handoff rule (describeHandoff): the prerequisite must be ready and the task must not need founder direction. */
+export function dependencyArc(task: Task, parent: Task, state: WorkspaceState): { blocked: boolean; reason: string } {
+  const handoff = describeHandoff(task, state), prerequisite = handoff.prerequisites.find(item => item.taskId === parent.id);
+  if (!prerequisite?.ready) return { blocked: true, reason: prerequisite?.reason ?? 'This is not a recorded prerequisite of the task.' };
+  return handoff.needsDirection ? { blocked: true, reason: 'Founder direction is still required.' } : { blocked: false, reason: prerequisite.reason };
+}
+
 /** A visual projection of recorded workspace state. It never runs agents or invents conversations. */
 export function createOfficeScene(container: HTMLElement, onSelect: (selection: OfficeSelection) => void): OfficeSceneController {
   let renderer: THREE.WebGLRenderer;
@@ -281,7 +289,7 @@ export function createOfficeScene(container: HTMLElement, onSelect: (selection: 
     currentAccessibleLabel = `${state.mode === 'demo' ? 'Sample 3D office replay; no agents are running.' : '3D office showing recorded live workspace status.'} Rotate or zoom the office; choose an agent, department or work light. An accessible team list is available below.`;
     if (!contextUnavailable) canvas.setAttribute('aria-label', currentAccessibleLabel);
     canvas.dataset.mode = state.mode;
-    const signature = JSON.stringify([state.mode, state.departments.map(item => [item.id, item.name, item.color]), state.agents.map(item => [item.id, item.name, item.role, item.provider, item.enabled, item.departmentId]), state.tasks.map(item => [item.id, item.title, item.departmentId, item.agentId, item.status, item.dependsOn, item.requiresDirection, item.handoff, !!item.artifact.trim(), item.evidence.length, !!item.preview?.html]), state.decisions.filter(item => item.status === 'open').length]);
+    const signature = JSON.stringify([state.mode, state.departments.map(item => [item.id, item.name, item.color]), state.agents.map(item => [item.id, item.name, item.role, item.provider, item.enabled, item.departmentId]), state.tasks.map(item => [item.id, item.title, item.departmentId, item.agentId, item.status, item.dependsOn, item.requiresDirection, item.handoff, !!item.workspacePath, !!item.artifact.trim(), item.evidence.length, !!item.preview?.html]), state.decisions.filter(item => item.status === 'open').map(item => item.taskIds)]);
     if (signature === lastSignature) { resize(); syncFrame(); return; }
     lastSignature = signature; scene.remove(dynamicGroup); dynamicResources.dispose(); dynamicResources = new Resources(); dynamicGroup = new THREE.Group(); scene.add(dynamicGroup); animatedLights = []; animatedFlows = []; focusPositions = new Map();
     const resources = dynamicResources, taskPositions = new Map<string, THREE.Vector3>(), agentPositions = new Map<string, THREE.Vector3>();
@@ -343,10 +351,9 @@ export function createOfficeScene(container: HTMLElement, onSelect: (selection: 
         if (!previous || !start || start.distanceTo(end) < .05) continue;
         const middle = start.clone().lerp(end, .5); middle.y = Math.min(5, 1.7 + start.distanceTo(end) * .17);
         const curve = new THREE.CatmullRomCurve3([start, start.clone().lerp(middle, .52), middle, middle.clone().lerp(end, .48), end]);
-        const dependencyReady = previous.status === 'done' || (task.handoff === 'delivery' && previous.status === 'review');
-        const blocked = !dependencyReady || previous.requiresDirection;
-        const color = previous.status === 'failed' ? '#ce8176' : previous.status === 'paused' ? '#939fa4' : blocked || task.requiresDirection ? '#c6a46b' : task.status === 'running' ? '#6faaa4' : '#a8b6ae';
-        const tube = new THREE.Mesh(resources.geometry(new THREE.TubeGeometry(curve, 36, blocked ? .032 : .022, 5, false)), resources.material(color, { transparent: true, opacity: blocked ? .78 : .57 })); tube.userData.selection = { kind: 'task', id: task.id } satisfies OfficeSelection; tube.userData.title = `Dependency: ${previous.title} → ${task.title}${blocked ? ` · blocked: ${previous.requiresDirection ? 'needs direction' : previous.status}` : ''}`; dynamicGroup.add(tube);
+        const { blocked, reason } = dependencyArc(task, previous, state);
+        const color = previous.status === 'failed' ? '#ce8176' : previous.status === 'paused' ? '#939fa4' : blocked ? '#c6a46b' : task.status === 'running' ? '#6faaa4' : '#a8b6ae';
+        const tube = new THREE.Mesh(resources.geometry(new THREE.TubeGeometry(curve, 36, blocked ? .032 : .022, 5, false)), resources.material(color, { transparent: true, opacity: blocked ? .78 : .57 })); tube.userData.selection = { kind: 'task', id: task.id } satisfies OfficeSelection; tube.userData.title = `Dependency: ${previous.title} → ${task.title}${blocked ? ` · blocked: ${reason}` : ''}`; dynamicGroup.add(tube);
         const arrow = new THREE.Mesh(resources.geometry(new THREE.ConeGeometry(.09, .22, 8)), resources.material(color)); arrow.position.copy(curve.getPointAt(.88)); arrow.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), curve.getTangentAt(.88).normalize()); dynamicGroup.add(arrow);
         if (task.status === 'running' && !blocked) { const bead = sphere(resources, dynamicGroup, .075, [start.x, start.y, start.z], '#83b4a9'); animatedFlows.push({ mesh: bead, curve, offset: arcs * .19 }); }
         arcs++;

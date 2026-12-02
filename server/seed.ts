@@ -1,9 +1,8 @@
-import type { Agent, Department, Task, TaskStage, WorkspaceState } from '../src/lib/types.ts';
+import type { Agent, Department, Task, WorkspaceState } from '../src/lib/types.ts';
+import { inferTaskStage } from '../src/lib/rules.ts';
 
-export function inferTaskStage(task: Pick<Task, 'departmentId' | 'title'>, role = ''): TaskStage {
-  if (task.departmentId === 'engineering') return /quality|\bqa\b|verify|verification|acceptance|checks|tests/i.test(`${task.title} ${role}`) ? 'verify' : 'build';
-  return ({ product: 'idea', design: 'design', marketing: 'launch', sales: 'launch', support: 'support', operations: 'operations' } as const)[task.departmentId];
-}
+// The server assigns task.stage with the same rule the mission view uses.
+export { inferTaskStage };
 
 export const departments: Department[] = [
   { id: 'product', name: 'Product', description: 'Decide what to build and why.', color: '#8b7cf8', icon: 'compass' },

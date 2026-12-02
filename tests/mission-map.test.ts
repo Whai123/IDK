@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { Decision, Task, WorkspaceState } from '../src/lib/types.ts';
 import { createState } from '../server/seed.ts';
 import { decisionImpact, describeHandoff, inferTaskStage, renderMissionMap } from '../src/mission-map.ts';
+import { dependencyArc } from '../src/office-scene.ts';
 
 const now = '2026-10-12T00:00:00.000Z';
 function task(id: string, changes: Partial<Task> = {}): Task {
@@ -127,4 +128,28 @@ test('empty lanes, missing prerequisites and cyclic edges remain readable withou
   assert.ok(!html.includes('NaN')); assert.ok(!html.includes('undefined'));
   const sample = renderMissionMap(createState('demo', now), null);
   assert.match(sample, /Sample workflow · no provider work is implied/);
+});
+
+test('office dependency arcs are ready exactly when the mission view says that handoff is ready', () => {
+  const unretained = task('unretained', { status: 'review' });
+  const verify = task('verify', { dependsOn: [unretained.id], handoff: 'delivery' });
+  const accepted = task('accepted', { status: 'done', requiresDirection: true });
+  const draft = task('draft', { status: 'running' });
+  const launch = task('launch', { departmentId: 'marketing', dependsOn: [accepted.id, draft.id] });
+  const card = decision('direction', [launch.id]);
+  const workspace = state([unretained, verify, accepted, draft, launch], [card]);
+  const agrees = (child: Task, parent: Task) => {
+    const handoff = describeHandoff(child, workspace), prerequisite = handoff.prerequisites.find((item) => item.taskId === parent.id)!;
+    assert.equal(dependencyArc(child, parent, workspace).blocked, !prerequisite.ready || handoff.needsDirection, `${parent.id} → ${child.id}`);
+  };
+  // A delivery handoff without a retained worktree is blocked, as describeHandoff says.
+  agrees(verify, unretained); assert.match(dependencyArc(verify, unretained, workspace).reason, /worktree/);
+  unretained.workspacePath = '/retained/unretained'; agrees(verify, unretained); assert.equal(dependencyArc(verify, unretained, workspace).blocked, false);
+  // An open decision on the downstream task blocks its handoff even though its requiresDirection flag is false.
+  agrees(launch, accepted); assert.match(dependencyArc(launch, accepted, workspace).reason, /direction/i);
+  agrees(launch, draft); assert.match(dependencyArc(launch, draft, workspace).reason, /accept/);
+  // Once answered, the accepted prerequisite is ready (a stale flag on the parent does not gate it) and the unaccepted one is not.
+  card.status = 'resolved';
+  agrees(launch, accepted); assert.equal(dependencyArc(launch, accepted, workspace).blocked, false);
+  agrees(launch, draft); assert.equal(dependencyArc(launch, draft, workspace).blocked, true);
 });

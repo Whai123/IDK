@@ -1,5 +1,6 @@
 import type { Decision, Task, TaskStage, TaskStatus, WorkspaceState } from './lib/types.ts';
 import { providerLabels } from './lib/provider-labels.ts';
+import { inferTaskStage as inferStage } from './lib/rules.ts';
 
 export type { TaskStage } from './lib/types.ts';
 
@@ -27,19 +28,11 @@ const stages: { id: TaskStage; title: string; description: string }[] = [
   { id: 'support', title: 'Support', description: 'Customer understanding' },
   { id: 'operations', title: 'Operations', description: 'Repository and team health' },
 ];
-const stageIds = new Set(stages.map((stage) => stage.id));
 const terminalStatuses = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
 
-/** Stages organize the work; only dependsOn establishes an actual handoff. */
+/** Stages organize the work; only dependsOn establishes an actual handoff. The server assigns task.stage with the same rule (src/lib/rules.ts). */
 export function inferTaskStage(task: Task, state: WorkspaceState): TaskStage {
-  if (task.stage && stageIds.has(task.stage)) return task.stage;
-  if (task.runType === 'audit') return 'operations';
-  if (task.departmentId === 'engineering') {
-    const role = state.agents.find((agent) => agent.id === task.agentId)?.role ?? '';
-    if (task.handoff === 'delivery' || /\b(qa|quality|test|testing|verification)\b/i.test(role) || /^(verify|verification|test|review acceptance)\b/i.test(task.title)) return 'verify';
-    return 'build';
-  }
-  return ({ product: 'idea', design: 'design', marketing: 'launch', sales: 'launch', support: 'support', operations: 'operations' } as const)[task.departmentId];
+  return inferStage(task, state.agents.find((agent) => agent.id === task.agentId)?.role);
 }
 
 export function describeHandoff(task: Task, state: WorkspaceState): HandoffDescription {

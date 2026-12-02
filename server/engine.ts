@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import type { ActionResponse, Agent, Decision, DepartmentId, Evidence, HistoryCheckpoint, HistoryEntry, HistoryResponse, Message, ProviderStatus, RuntimeConfig, Task, TaskStatus, TeamTemplate, WorkspaceAction, WorkspaceState } from '../src/lib/types.ts';
 import { createState, departments, inferTaskStage } from './seed.ts';
+import { isQualityRole } from '../src/lib/rules.ts';
 import { appendCheckpoint, createCheckpoint, HISTORY_RETAINED_LIMIT, WorkspaceStore } from './store.ts';
 import type { PersistedWorkspace } from './store.ts';
 import { LIMITS } from '../src/lib/limits.ts';
@@ -267,7 +268,7 @@ export class WorkspaceEngine {
     if (parent.departmentId !== 'engineering' || parent.handoff === 'delivery' || !parent.workspacePath) return;
     const key = `${state.company.repoPath}\0qa:${parent.id}`;
     if (this.data.findingTaskIds[key]) return;
-    const agent = state.agents.find((candidate) => candidate.enabled && candidate.departmentId === 'engineering' && /quality|\bqa\b|test/i.test(candidate.role));
+    const agent = state.agents.find((candidate) => candidate.enabled && candidate.departmentId === 'engineering' && isQualityRole(candidate.role));
     if (!agent) return;
     const now = this.time(); const id = randomUUID(); this.data.findingTaskIds[key] = id;
     state.tasks.push({ id, title: `Verify: ${parent.title}`, description: `Review the delivered implementation in its retained worktree. Read the predecessor artifact and choose the relevant checks from the repository. Run checks and report their exact commands, outcomes, and any limitations. Do not edit product files, silently repair failures, publish, or merge. A successful provider exit is not proof that checks passed.`, departmentId: 'engineering', stage: 'verify', agentId: agent.id, status: 'queued', priority: parent.priority, source: 'repo', runType: 'cli', missionRevision: parent.missionRevision, dependsOn: [parent.id], handoff: 'delivery', requiresDirection: false, evidence: [], artifact: '', createdAt: now, updatedAt: now });
