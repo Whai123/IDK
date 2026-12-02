@@ -1,4 +1,4 @@
-import { realpath, rmdir } from 'node:fs/promises';
+import { lstat, realpath, rmdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { ArtifactError, retainedWorktree } from './artifacts.ts';
@@ -6,23 +6,44 @@ import { runCommand } from './providers.ts';
 import type { CommandRunner } from './providers.ts';
 
 export interface WorktreeRemoval {
-  /** The canonical path Git removed. */
+  /** The canonical path Git removed, or the recorded path when it was already missing. */
   workspacePath: string;
   /** The emptied mkdtemp directory that held it, when that was removed too. */
   removedDirectory: string | null;
   /** Whether `git worktree prune` then succeeded. The worktree is removed either way. */
   pruned: boolean;
+  /** Whether the worktree directory was already missing, so nothing was deleted and only `git worktree prune` ran. */
+  missing: boolean;
 }
 
 // runProviderTask creates each fresh worktree at mkdtemp(tmpdir()/startup-team-task-)/workspace.
 const TASK_DIRECTORY = /^startup-team-task-[A-Za-z0-9]{6}$/;
 
+// Git's stale worktree registrations, pruned from the connected checkout. Reports whether pruning succeeded; it never throws.
+async function prune(repo: string, runner: CommandRunner): Promise<boolean> {
+  try { const result = await runner('git', ['-c', 'core.fsmonitor=false', 'worktree', 'prune'], { cwd: repo, timeoutMs: 30_000, outputLimitBytes: 65_536 }); return result.exitCode === 0 && !result.timedOut && !result.interrupted; }
+  catch { return false; }
+}
+
 /**
  * Removes one retained task worktree on the founder's explicit request. The path must pass the same checks as file inspection: a separate,
  * registered worktree of the connected repository, never the checkout itself. Besides that worktree, only its own now-empty mkdtemp
  * directory in tmpdir() and Git's stale worktree registrations are removed.
+ * When the recorded path itself no longer exists (ENOENT) and the connected checkout does, nothing is deleted: only stale registrations are
+ * pruned, so the engine can clear the record. Any other path, including a dangling symlink, still has to pass the checks.
  */
 export async function removeTaskWorktree(input: { repoPath: string; workspacePath: string }, runner: CommandRunner = runCommand): Promise<WorktreeRemoval> {
+  const absent = await lstat(input.workspacePath).then(() => false, (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+  const checkout = absent ? await realpath(input.repoPath).then(async (path) => (await stat(path)).isDirectory() ? path : null).catch(() => null) : null;
+  // A missing connected repository falls through to retainedWorktree, which refuses it.
+  if (checkout) {
+    let root;
+    try { root = await runner('git', ['-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel'], { cwd: checkout, timeoutMs: 6000, outputLimitBytes: 8192 }); }
+    catch { throw new ArtifactError('Native Git is unavailable on this server. The missing worktree’s record was not cleared.', 503); }
+    // Prune only the connected checkout's own registrations, never those of a repository that merely encloses the path.
+    if (root.exitCode !== 0 || root.timedOut || root.interrupted || root.truncated || await realpath(root.stdout.trim()).catch(() => null) !== checkout) throw new ArtifactError('The connected repository is no longer a Git checkout. The missing worktree’s record was not cleared.', 409);
+    return { workspacePath: input.workspacePath, removedDirectory: null, pruned: await prune(checkout, runner), missing: true };
+  }
   const { repo, workspace } = await retainedWorktree(input.repoPath, input.workspacePath, runner);
   const directory = dirname(workspace), temporary = await realpath(tmpdir()).catch(() => null);
   let removed;
@@ -34,8 +55,6 @@ export async function removeTaskWorktree(input: { repoPath: string; workspacePat
   if (temporary && dirname(directory) === temporary && TASK_DIRECTORY.test(basename(directory))) {
     try { await rmdir(directory); removedDirectory = directory; } catch { /* Not empty, or already gone: keep it. */ }
   }
-  let pruned = false;
-  try { const prune = await runner('git', ['-c', 'core.fsmonitor=false', 'worktree', 'prune'], { cwd: repo, timeoutMs: 30_000, outputLimitBytes: 65_536 }); pruned = prune.exitCode === 0 && !prune.timedOut && !prune.interrupted; }
-  catch { /* The worktree is already removed; report that pruning did not run. */ }
-  return { workspacePath: workspace, removedDirectory, pruned };
+  // The worktree is already removed, so a failed prune is reported, not thrown.
+  return { workspacePath: workspace, removedDirectory, pruned: await prune(repo, runner), missing: false };
 }

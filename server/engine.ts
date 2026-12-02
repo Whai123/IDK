@@ -7,7 +7,7 @@ import { appendCheckpoint, createCheckpoint, HISTORY_RETAINED_LIMIT, WorkspaceSt
 import type { PersistedWorkspace } from './store.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
-import { HANDOFF_WORKTREE, worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
+import { HANDOFF_WORKTREE, sharedWorktreeTasks, worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
@@ -16,8 +16,8 @@ export interface EngineAdapters {
   inspectRepository(path: string): Promise<Inspection>;
   checkProviders(): Promise<ProviderStatus[]>;
   runProviderTask(input: { provider: Agent['provider']; repoPath: string; upstreamWorkspacePath?: string; decisions?: Pick<Decision, 'id' | 'title' | 'answer' | 'departmentId' | 'taskIds' | 'answeredAt'>[]; task: Pick<Task, 'id' | 'title' | 'description'>; agent: Pick<Agent, 'name' | 'role' | 'departmentId'>; mission: string; messages: Message[]; signal: AbortSignal }): Promise<ProviderResult>;
-  /** Removes one validated, registered task worktree (and nothing else); called only for the founder's remove_worktree action. */
-  removeWorktree(input: { repoPath: string; workspacePath: string }): Promise<{ workspacePath: string; removedDirectory: string | null; pruned: boolean }>;
+  /** Removes one validated, registered task worktree (and nothing else), or only prunes when its directory is already missing (`missing`); called only for the founder's remove_worktree action. */
+  removeWorktree(input: { repoPath: string; workspacePath: string }): Promise<{ workspacePath: string; removedDirectory: string | null; pruned: boolean; missing?: boolean }>;
 }
 export class ActionError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 
@@ -401,21 +401,33 @@ export class WorkspaceEngine {
             const blocker = worktreeRemovalBlocker(state, task, (value) => aliases.has(value)); if (blocker) throw new ActionError(blocker, 409);
             if (this.job) throw new ActionError('A provider job is running. Wait for it to finish, or pause it, before removing a worktree.', 409);
             if (!state.company.repoPath) throw new ActionError('Connect the repository before removing a task worktree.', 409);
+            // findingTaskIds is not in WorkspaceState, so the UI cannot mirror this check; refuse before any Git work, as start and resume do.
+            if (!this.taskMatchesRepo(state, task)) throw new ActionError('Reconnect this task’s repository before removing its worktree.', 409);
             const removal = await this.adapters.removeWorktree({ repoPath: state.company.repoPath, workspacePath: path! });
             irreversible = 'The worktree removal';
+            const pruned = removal.pruned ? 'git worktree prune then cleared stale worktree registrations.' : 'git worktree prune did not complete; stale registrations may remain.';
             delete task.workspacePath; if (task.handoffWorkspacePath && aliases.has(task.handoffWorkspacePath)) delete task.handoffWorkspacePath;
-            task.evidence.push({ id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this task's retained worktree with git worktree remove --force: ${removal.workspacePath}\n${removal.removedDirectory ? `Its empty temporary directory was removed: ${removal.removedDirectory}` : 'No enclosing directory was removed.'}\n${removal.pruned ? 'git worktree prune then cleared stale worktree registrations.' : 'git worktree prune did not complete; stale registrations may remain.'}\nChanges that existed only in this worktree, including untracked files, are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
+            task.evidence.push(removal.missing
+              ? { id: randomUUID(), label: 'Retained worktree already missing', detail: `The founder cleared this task's record of its retained worktree, which was already missing: ${removal.workspacePath}\nNothing was deleted. ${pruned}\nChanges that existed only in this worktree are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() }
+              : { id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this task's retained worktree with git worktree remove --force: ${removal.workspacePath}\n${removal.removedDirectory ? `Its empty temporary directory was removed: ${removal.removedDirectory}` : 'No enclosing directory was removed.'}\n${pruned}\nChanges that existed only in this worktree, including untracked files, are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
             task.updatedAt = this.time();
-            // Any other task that records this worktree is dismissed (others block removal). Clear those records too, so none points at the deleted directory.
-            for (const item of state.tasks) {
-              if (item === task || ![item.workspacePath, item.handoffWorkspacePath].some((value) => !!value && aliases.has(value))) continue;
+            // Any other task that records this worktree is done or dismissed (others block removal). Clear those records too, so none points at the deleted directory.
+            for (const item of sharedWorktreeTasks(state, task, (value) => aliases.has(value))) {
               if (item.workspacePath && aliases.has(item.workspacePath)) delete item.workspacePath;
               if (item.handoffWorkspacePath && aliases.has(item.handoffWorkspacePath)) delete item.handoffWorkspacePath;
-              item.evidence.push({ id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this shared retained worktree through “${task.title}”: ${removal.workspacePath}\nThis task's record of it was cleared. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
+              item.evidence.push(removal.missing
+                ? { id: randomUUID(), label: 'Retained worktree already missing', detail: `The founder cleared the record of this shared retained worktree, which was already missing, through “${task.title}”: ${removal.workspacePath}\nNothing was deleted; this task's record of it was cleared. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() }
+                : { id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this shared retained worktree through “${task.title}”: ${removal.workspacePath}\nThis task's record of it was cleared. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
               item.updatedAt = this.time();
             }
-            this.activity(state, 'Retained worktree removed', `${task.title}. The founder removed its retained worktree; unmerged changes in it are gone. Recorded reports and evidence remain.`, task.departmentId);
-            notice = 'Retained worktree removed. Recorded reports and evidence remain in the workbench.'; break;
+            if (removal.missing) {
+              this.activity(state, 'Missing retained worktree cleared', `${task.title}. Its retained worktree was already missing; nothing was deleted and its record was cleared. Recorded reports and evidence remain.`, task.departmentId);
+              notice = 'The retained worktree was already missing; nothing was deleted and its record was cleared. Recorded reports and evidence remain in the workbench.';
+            } else {
+              this.activity(state, 'Retained worktree removed', `${task.title}. The founder removed its retained worktree; unmerged changes in it are gone. Recorded reports and evidence remain.`, task.departmentId);
+              notice = 'Retained worktree removed. Recorded reports and evidence remain in the workbench.';
+            }
+            break;
           }
           case 'task_action': {
             const task = state.tasks.find((item) => item.id === action.taskId); if (!task) throw new ActionError('Unknown task.', 404);

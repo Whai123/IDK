@@ -4,7 +4,7 @@ import type { OfficeSelection } from './office-scene';
 import { decisionImpact, describeHandoff, inferTaskStage, renderMissionMap } from './mission-map';
 import { LIMITS } from './lib/limits';
 import { PROVIDER_IDS, providerLabels } from './lib/provider-labels';
-import { worktreeRemovalBlocker } from './lib/worktrees';
+import { sharedWorktreeTasks, worktreeRemovalBlocker } from './lib/worktrees';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 type View = 'overview' | 'mission' | 'timeline' | 'office' | 'department' | 'team' | 'settings';
@@ -508,7 +508,10 @@ function worktreeRemoval(task: Task): string {
   if (!task.workspacePath || worktreeRemovalBlocker(state!, task)) return '';
   const id = esc(task.id), path = esc(task.workspacePath);
   if (worktreeRemovalConfirm !== taskKey(task)) return `<div class="worktree-removal"><span>Retained worktree <code>${path}</code></span><button id="remove-worktree-${id}" class="button button-small button-quiet" data-remove-worktree="${id}"${disabled()}>Remove worktree</button></div>`;
-  return `<div class="worktree-removal is-confirming" role="group" aria-labelledby="remove-worktree-warning-${id}"><p id="remove-worktree-warning-${id}">${icon('alert')}<span><strong>Remove this retained worktree?</strong> Unmerged changes in this worktree will be lost, including untracked and ignored files. Accepting a delivery does not merge it into your checkout. Recorded reports and evidence stay in the workbench.</span></p><code>${path}</code><div class="form-actions"><button id="remove-worktree-confirm-${id}" class="button button-small button-danger" data-remove-worktree-confirm="${id}"${disabled()}>Remove worktree and lose unmerged changes</button><button id="remove-worktree-cancel-${id}" class="button button-small button-secondary" data-remove-worktree-cancel="${id}">Keep worktree</button></div></div>`;
+  // Other tasks that record this worktree are done or dismissed here; the server clears their records too. The done ones are named.
+  const done = sharedWorktreeTasks(state!, task).filter(item => item.status === 'done');
+  const shared = done.length ? `<p><span>Removing it also clears the worktree record of ${done.length === 1 ? 'this done task' : 'these done tasks'}: ${done.map(item => `“${esc(item.title)}”`).join(', ')}.</span></p>` : '';
+  return `<div class="worktree-removal is-confirming" role="group" aria-labelledby="remove-worktree-warning-${id}"><p id="remove-worktree-warning-${id}">${icon('alert')}<span><strong>Remove this retained worktree?</strong> Unmerged changes in this worktree will be lost, including untracked and ignored files. Accepting a delivery does not merge it into your checkout. Recorded reports and evidence stay in the workbench.</span></p>${shared}<code>${path}</code><div class="form-actions"><button id="remove-worktree-confirm-${id}" class="button button-small button-danger" data-remove-worktree-confirm="${id}"${disabled()}>Remove worktree and lose unmerged changes</button><button id="remove-worktree-cancel-${id}" class="button button-small button-secondary" data-remove-worktree-cancel="${id}">Keep worktree</button></div></div>`;
 }
 
 function previewWorkbench(task: Task): string {

@@ -952,6 +952,7 @@ select[multiple] option { padding: 6px; border-radius: 3px; font-size: 11px; }
 .worktree-removal.is-confirming { display: block; border-color: #a267675a; background: #63342b22; color: #d2a29e; }
 .worktree-removal.is-confirming p { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px; }
 .worktree-removal.is-confirming p .icon { flex: 0 0 auto; width: 15px; height: 15px; margin-top: 2px; }
+.worktree-removal.is-confirming p > span { min-width: 0; overflow-wrap: anywhere; }
 .worktree-removal.is-confirming code { display: block; margin-bottom: 4px; }
 .button-danger { background: #7a3230; color: #ffe3df; border-color: #c7646063; }
 .button-danger:hover:not(:disabled) { background: #8d3a37; }

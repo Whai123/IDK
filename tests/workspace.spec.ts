@@ -573,7 +573,10 @@ test('a live task worktree is removed from the workbench only after an explicit 
   for (const item of live.tasks) { if (item.status === 'running') item.status = 'paused'; delete item.workspacePath; delete item.handoffWorkspacePath; }
   const task = live.tasks.find(item => item.status === 'review')!;
   task.workspacePath = '/tmp/startup-team-task-<b>fixture</b>/workspace';
-  const removed = structuredClone(live); delete removed.tasks.find(item => item.id === task.id)!.workspacePath;
+  // A done task that records the same worktree (as a done QA handoff does) does not block removal; the confirmation names it because its record is cleared too.
+  const sharer = live.tasks.find(item => item.id !== task.id && !item.dependsOn.includes(task.id))!;
+  sharer.status = 'done'; sharer.title = 'Verify <i>shared</i> delivery'; sharer.workspacePath = task.workspacePath;
+  const removed = structuredClone(live); delete removed.tasks.find(item => item.id === task.id)!.workspacePath; delete removed.tasks.find(item => item.id === sharer.id)!.workspacePath;
   const checkpoint: HistoryCheckpoint = { id: 'fixture-worktree-checkpoint', recordedAt: '2026-01-01T00:00:00.000Z', kind: 'provider_completed', title: 'Fixture worktree checkpoint', detail: 'Intercepted fixture.', source: 'live', taskIds: [task.id], decisionIds: [], missionRevision: live.company.missionRevision, limitations: [], snapshot: live };
   const posted: unknown[] = []; let refuse = true;
   await page.route('**/api/state', route => route.fulfill({ json: live }));
@@ -598,6 +601,7 @@ test('a live task worktree is removed from the workbench only after an explicit 
   await expect(dialog.locator('.worktree-removal code')).toHaveText(task.workspacePath);
   await dialog.getByRole('button', { name: 'Remove worktree', exact: true }).click();
   await expect(warning).toBeVisible();
+  await expect(dialog.getByText('Removing it also clears the worktree record of this done task: “Verify <i>shared</i> delivery”.', { exact: true })).toBeVisible();
   await dialog.getByRole('button', { name: 'Keep worktree', exact: true }).click();
   await expect(warning).toHaveCount(0);
   expect(posted).toEqual([]);

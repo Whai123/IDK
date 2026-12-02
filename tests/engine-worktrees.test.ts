@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ActionError, validateAction } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { ArtifactError } from '../server/artifacts.ts';
+import { runCommand } from '../server/providers.ts';
+import { removeTaskWorktree } from '../server/worktrees.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 import type { WorkspaceState } from '../src/lib/types.ts';
@@ -45,6 +47,66 @@ test('removing a retained worktree clears the task’s paths and records observe
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'parent' }), refused(409, /no retained worktree/));
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'unknown' }), refused(404));
   assert.equal(removals.length, 2);
+});
+
+test('a worktree shared by a task and its QA handoff can be removed once both are done, clearing both records', async (t) => {
+  const { engine, repo, removals } = await fixture(t, { tasks: [task('engineering', { status: 'done', departmentId: 'engineering', workspacePath: '/retained/shared' }), task('qa', { status: 'review', departmentId: 'engineering', dependsOn: ['engineering'], handoff: 'delivery', workspacePath: '/retained/shared', handoffWorkspacePath: '/retained/shared' }), task('elsewhere', { status: 'done', workspacePath: '/retained/other' })] });
+  await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'engineering' }), refused(409, /Other tasks still use this worktree: “qa”\./));
+  await engine.dispatch({ type: 'task_action', taskId: 'qa', action: 'accept' });
+  await assert.rejects(engine.dispatch({ type: 'task_action', taskId: 'qa', action: 'dismiss' }), refused(409, /already closed/));
+  for (const item of engine.getState().tasks.filter((entry) => entry.id !== 'elsewhere')) assert.equal(worktreeRemovalBlocker(engine.getState(), item), null, 'the UI offers the removal the server accepts');
+  const checkpoints = engine.getHistory().entries.length;
+  const response = await engine.dispatch({ type: 'remove_worktree', taskId: 'qa' });
+  assert.deepEqual(removals, [{ repoPath: repo, workspacePath: '/retained/shared' }]);
+  for (const id of ['engineering', 'qa']) {
+    const item = response.state.tasks.find((entry) => entry.id === id)!, evidence = item.evidence.at(-1)!;
+    assert.equal(item.workspacePath, undefined); assert.equal(item.handoffWorkspacePath, undefined);
+    assert.equal(evidence.label, 'Retained worktree removed'); assert.equal(evidence.source, 'observed'); assert.equal(evidence.kind, 'command'); assert.match(evidence.detail, /\/retained\/shared/);
+  }
+  assert.match(response.state.tasks.find((entry) => entry.id === 'engineering')!.evidence.at(-1)!.detail, /through “qa”/);
+  assert.equal(response.state.tasks.find((entry) => entry.id === 'elsewhere')?.workspacePath, '/retained/other', 'a different worktree is kept');
+  assert.equal(engine.getHistory().entries.length, checkpoints + 1); assert.deepEqual(engine.getHistory().entries[0].taskIds.sort(), ['engineering', 'qa']);
+});
+
+test('a task worktree deleted outside the app is cleared, with its done sharers, by pruning its registration', async (t) => {
+  const parent = await mkdtemp(join(tmpdir(), 'startup-team-task-')), gone = join(parent, 'workspace'); t.after(() => rm(parent, { recursive: true, force: true }));
+  const { engine, repo } = await fixture(t, { remove: (input) => removeTaskWorktree(input), tasks: [task('engineering', { status: 'done', departmentId: 'engineering', workspacePath: gone }), task('qa', { status: 'done', departmentId: 'engineering', dependsOn: ['engineering'], handoff: 'delivery', workspacePath: gone }), task('kept', { status: 'review', workspacePath: '/retained/kept' })] });
+  const git = async (args: string[]) => { const result = await runCommand('git', args, { cwd: repo, timeoutMs: 5000 }); assert.equal(result.exitCode, 0, result.stderr); return result.stdout; };
+  await git(['init', '-q']); await git(['-c', 'user.name=Worktree Fixture', '-c', 'user.email=worktree@example.test', 'commit', '-q', '--allow-empty', '-m', 'Fixture']);
+  await git(['worktree', 'add', '--detach', gone, 'HEAD']);
+  await rm(parent, { recursive: true, force: true }); // Deleted outside the app: only the records and the registration remain.
+  const response = await engine.dispatch({ type: 'remove_worktree', taskId: 'engineering' });
+  for (const id of ['engineering', 'qa']) {
+    const item = response.state.tasks.find((entry) => entry.id === id)!, evidence = item.evidence.at(-1)!;
+    assert.equal(item.workspacePath, undefined);
+    assert.equal(evidence.label, 'Retained worktree already missing'); assert.equal(evidence.source, 'observed'); assert.equal(evidence.kind, 'command');
+    assert.ok(evidence.detail.includes(gone)); assert.match(evidence.detail, /already missing/); assert.match(evidence.detail, /[Nn]othing was deleted/);
+  }
+  assert.match(response.notice ?? '', /already missing/);
+  assert.deepEqual((await git(['worktree', 'list', '--porcelain'])).split('\n').filter((line) => line.startsWith('worktree ')), [`worktree ${await realpath(repo)}`], 'the stale registration is pruned');
+  assert.equal(await access(join(repo, '.git')).then(() => true, () => false), true, 'the connected checkout is untouched');
+  assert.equal(response.state.tasks.find((entry) => entry.id === 'kept')?.workspacePath, '/retained/kept');
+});
+
+test('removing the worktree of a task from another repository is refused before any Git work', async (t) => {
+  const { engine, repo, removals } = await fixture(t);
+  const other = await realpath(await mkdtemp(join(tmpdir(), 'startup-other-repo-'))); t.after(() => rm(other, { recursive: true, force: true }));
+  await engine.dispatch({ type: 'connect_repo', path: repo });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await engine.dispatch({ type: 'create_task', title: 'Draft the launch post', description: 'For this repository.', departmentId: 'marketing' });
+  const created = engine.getState().tasks.at(-1)!;
+  const emitted: WorkspaceState[] = []; engine.subscribe((state) => emitted.push(state));
+  await engine.dispatch({ type: 'task_action', taskId: created.id, action: 'start' });
+  // Like a client, act on the emitted result; the job slot is released right after it is emitted.
+  await waitFor(() => emitted.some((state) => state.tasks.find((item) => item.id === created.id)?.status === 'review')); await new Promise<void>((resolve) => setImmediate(resolve));
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: false } });
+  await engine.dispatch({ type: 'connect_repo', path: other });
+  assert.ok(engine.getState().tasks.find((item) => item.id === created.id)?.workspacePath);
+  await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: created.id }), refused(409, /^Reconnect this task’s repository before removing its worktree\.$/));
+  assert.equal(removals.length, 0, 'the worktree adapter is not called');
+  await engine.dispatch({ type: 'connect_repo', path: repo });
+  await engine.dispatch({ type: 'remove_worktree', taskId: created.id });
+  assert.equal(removals.length, 1);
 });
 
 test('an unfinished delivery handoff that has yet to inherit the worktree blocks its removal, so it is never stranded', async (t) => {
@@ -108,7 +170,7 @@ test('removal is refused in demo, for queued or running tasks, while a provider 
 test('another task that records the same worktree through a symlinked path also blocks removal', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'startup-engine-alias-')); t.after(() => rm(directory, { recursive: true, force: true }));
   const real = join(directory, 'workspace'), alias = join(directory, 'alias'); await mkdir(real); await symlink(real, alias);
-  const { engine, removals } = await fixture(t, { tasks: [task('engineering', { status: 'done', workspacePath: alias }), task('qa', { status: 'review', workspacePath: real, handoffWorkspacePath: alias })] });
+  const { engine, removals } = await fixture(t, { tasks: [task('engineering', { status: 'failed', workspacePath: alias }), task('qa', { status: 'review', workspacePath: real, handoffWorkspacePath: alias })] });
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'engineering' }), refused(409, /“qa”/));
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'qa' }), refused(409, /“engineering”/));
   assert.equal(removals.length, 0);
