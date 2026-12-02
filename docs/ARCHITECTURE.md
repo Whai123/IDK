@@ -98,7 +98,7 @@ All shared wire types live in `src/lib/types.ts`. Changing one changes the wire 
 | Type | Key fields / notes |
 |---|---|
 | `WorkspaceState` | `schemaVersion: 1`, `mode: 'demo'\|'live'`, `company {name, mission, missionRevision, repoPath}`, `departments[]`, `agents[]`, `tasks[]`, `decisions[]`, `messages[]`, `activity[]`, `providers[]`, `config: RuntimeConfig`, `runtime {status, lastCycleAt, nextCycleAt, activeTaskId, error}` |
-| `Task` | `status: TaskStatus`, `departmentId`, `agentId\|null`, `dependsOn: string[]`, `handoff?: 'delivery'\|'acceptance'`, `stage?`, `requiresDirection`, `evidence[]`, `artifact` (accumulated output text), `workspacePath?` (retained worktree), `preview? {html, source, updatedAt}`, `source: 'sample'\|'repo'\|'founder'`, `runType: 'sample'\|'audit'\|'cli'`, `missionRevision` |
+| `Task` | `status: TaskStatus`, `departmentId`, `agentId\|null`, `dependsOn: string[]`, `handoff?: 'delivery'\|'acceptance'`, `stage?`, `requiresDirection`, `evidence[]`, `artifact` (accumulated output text), `workspacePath?` (retained worktree, set only from provider results), `handoffWorkspacePath?` (founder's worktree-handoff choice), `preview? {html, source, updatedAt}`, `source: 'sample'\|'repo'\|'founder'`, `runType: 'sample'\|'audit'\|'cli'`, `missionRevision` |
 | `Decision` | `status: 'open'\|'resolved'`, `options[]`, `recommendationId`, `taskIds[]` (the tasks it gates), `answer`, `answeredAt`, `source` |
 | `Evidence` | `kind: 'file'\|'command'\|'report'\|'diff'`, `source: 'sample'\|'observed'\|'agent'`. Observed evidence and agent claims are kept apart on purpose. |
 | `Agent` | `departmentId`, `provider: 'claude'\|'codex'`, `enabled` |
@@ -226,10 +226,10 @@ Rules not shown in the diagram:
   - It needs an enabled engineering agent whose role matches `/quality|\bqa\b|test/i`.
   - It is deduplicated by `${repoPath}\0qa:${parentId}`.
   - The QA task is created **`queued`** with `handoff:'delivery'` and `stage:'verify'`, so it runs automatically in the parent's worktree.
-- **Worktree coherence.** At reservation, the engine collects the `workspacePath` values of all `cli` parents. If there is more than one distinct path, or any parent has none, and the task's own `workspacePath` is not one of those paths, the task goes to `waiting` with the decision "Choose a coherent worktree handoff", and the engine persists `handoff_blocked` without calling a provider. Changes in different worktrees are never combined automatically.
+- **Worktree coherence.** At reservation, the engine collects the `workspacePath` values of all `cli` parents. If there is more than one distinct path, or any parent has none, and the task's `handoffWorkspacePath` is not one of those paths, the task goes to `waiting` with the decision "Choose a coherent worktree handoff", and the engine persists `handoff_blocked` without calling a provider. Changes in different worktrees are never combined automatically.
   - The decision offers one `handoff:worktree:<parentId>` option per distinct parent worktree, plus `handoff:hold`.
-  - Choosing a worktree sets the task's `workspacePath` to it; the next reservation accepts that choice and runs there.
-  - `handoff:hold`, or a free-text answer without an option, returns a `waiting` task to `proposed` (a `paused` one gets `pausedFrom: 'proposed'`) instead of re-queuing it into the same block.
+  - Choosing a worktree records it as the task's `handoffWorkspacePath` (the parent's recorded string). Reservations accept it as long as it is still one of the parents' paths, including re-runs after the provider has stored its canonical path in `workspacePath`. `task.workspacePath` stays unset until a provider actually adopts the worktree.
+  - `handoff:hold`, or a free-text answer without an option, clears `handoffWorkspacePath` and returns a `waiting` task to `proposed` (a `paused` one gets `pausedFrom: 'proposed'`) instead of re-queuing it into the same block.
 - **Upstream worktree.** It is the chosen path, else `workspaces[0]`, else `task.workspacePath`. That is how a re-run after direction continues in its own earlier worktree.
 - **Re-review.** If the job used an upstream worktree and `result.worktreeChanged !== false` (including `undefined`), every `done` parent that shares that path goes back to `review` with a `diff` evidence entry "Acceptance needs another review". This happens even for failed or invalidated jobs.
 
@@ -398,7 +398,7 @@ Errors are JSON `{error}`. `ActionError` and `ArtifactError` carry their own sta
 | `set_mode` | `mode` | Entering demo pauses the running live job |
 | `reset_demo` | — | Rebuilds the demo; live kept; forces a demo checkpoint |
 | `set_config` | `config: Partial<RuntimeConfig>` | `allowProviderRuns:true` gets 409 in demo. `paused` or disallowing runs pauses the running job. Always resets `nextCycleAt`. |
-| `resolve_decision` | `decisionId`, `optionId?`, `answer?` (at least one) | Option `revise` needs `answer`; releases gated tasks. On a worktree-handoff decision, `handoff:worktree:<parentId>` sets the task's worktree (409 if that parent has none), and anything else parks the task in `proposed` ([§4.2](#42-engine-serverenginets)). |
+| `resolve_decision` | `decisionId`, `optionId?`, `answer?` (at least one) | Option `revise` needs `answer`; releases gated tasks. On a worktree-handoff decision, `handoff:worktree:<parentId>` records the task's `handoffWorkspacePath` (409 if that parent has none), and anything else parks the task in `proposed` ([§4.2](#42-engine-serverenginets)). |
 | `task_action` | `taskId`, `action: start\|pause\|resume\|dismiss\|accept` | See the [lifecycle](#task-status-lifecycle). In live, `start` of a `cli` task needs `allowProviderRuns` and a repo. |
 | `create_task` | `title` (≤ 160), `description` (≤ 8000), `departmentId`, `agentId?`, `priority?`, `dependsOn?` (≤ 100, unique), `requiresDirection?` | The agent must be enabled and in the same department. Dependencies must exist, not be dismissed and match the repo. The task becomes `proposed` or `waiting`, never started. |
 | `set_task_preview` | `taskId`, `html` (≤ 64 KiB) or `null` | `null` removes the preview |

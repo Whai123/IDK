@@ -701,8 +701,10 @@ app.addEventListener('submit', event => {
 
     case 'create-task': {
       const owner = inputValue('#task-owner');
+      const dependsOn = Array.from(form.querySelector<HTMLSelectElement>('#task-dependencies')!.selectedOptions).map(option => option.value);
+      if (dependsOn.length > LIMITS.dependencies) { toast(`Choose at most ${LIMITS.dependencies} prerequisite tasks.`, true); break; }
       const fields = Array.from(form.querySelectorAll<HTMLElement>('[data-draft]')).map(el => el.dataset.draft!);
-      void requestAction({ type: 'create_task', title: inputValue('#task-title'), description: inputValue('#task-description'), departmentId: inputValue('#task-department') as DepartmentId, ...(owner ? { agentId: owner } : {}), priority: inputValue('#task-priority') as Priority, dependsOn: Array.from(form.querySelector<HTMLSelectElement>('#task-dependencies')!.selectedOptions).map(option => option.value), requiresDirection: form.querySelector<HTMLInputElement>('#task-direction')!.checked }, fields);
+      void requestAction({ type: 'create_task', title: inputValue('#task-title'), description: inputValue('#task-description'), departmentId: inputValue('#task-department') as DepartmentId, ...(owner ? { agentId: owner } : {}), priority: inputValue('#task-priority') as Priority, dependsOn, requiresDirection: form.querySelector<HTMLInputElement>('#task-direction')!.checked }, fields);
       break;
     }
     case 'preview': {

@@ -326,6 +326,7 @@ test('a divergent worktree handoff asks which prerequisite worktree to continue 
   await waitFor(() => engine.getState().tasks[2].status === 'review');
   assert.equal(calls.length, 1); assert.equal(calls[0].upstreamWorkspacePath, '/retained/second');
   assert.equal(engine.getState().tasks[2].workspacePath, '/retained/second');
+  assert.equal(engine.getState().tasks[2].handoffWorkspacePath, '/retained/second');
   assert.equal(openDecisionFor(engine.getState(), 'combined'), undefined, 'answering does not re-open the same handoff decision');
   assert.deepEqual(engine.getState().tasks.slice(0, 2).map((item) => item.status), ['done', 'done']);
 });
@@ -357,4 +358,36 @@ test('server validation uses the shared input limits and provider list', () => {
     validateAction({ type: 'add_agent', name: 'New role', role: 'Scoped work.', departmentId: 'marketing', provider });
   }
   assert.throws(() => validateAction({ type: 'add_agent', name: 'New role', role: 'Scoped work.', departmentId: 'marketing', provider: 'other' }), /provider/);
+});
+
+test('a chosen handoff worktree survives a re-run after the provider reports its canonical path', async (t) => {
+  let release!: () => void; const gate = new Promise<void>((resolve) => { release = resolve; });
+  // The real adapter returns realpath(upstream), e.g. /private/var/... on macOS, a different string for the same directory.
+  const { engine, calls } = await fixture(t, divergentWorktrees(async (input) => {
+    const canonical = `/canonical${input.upstreamWorkspacePath}`;
+    if (calls.length === 1) { await gate; return { exitCode: 0, stdout: 'Needs a choice', stderr: '', workspacePath: canonical, worktreeChanged: false, directionRequest: { question: 'Keep the existing copy?' } }; }
+    return { exitCode: 0, stdout: 'Second pass', stderr: '', workspacePath: canonical, worktreeChanged: false };
+  }));
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => engine.getState().tasks[2].status === 'waiting');
+  await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), 'combined')!.id, optionId: 'handoff:worktree:second' });
+  await waitFor(() => calls.length === 1);
+  assert.equal(engine.getState().tasks[2].workspacePath, undefined, 'a task that has not run does not show the prerequisite worktree as its own');
+  release();
+  await waitFor(() => engine.getState().tasks[2].status === 'waiting' && engine.getState().tasks[2].workspacePath === '/canonical/retained/second');
+  const direction = openDecisionFor(engine.getState(), 'combined')!; assert.equal(direction.title, 'The team needs your direction');
+  await engine.dispatch({ type: 'resolve_decision', decisionId: direction.id, optionId: 'continue' });
+  await waitFor(() => engine.getState().tasks[2].status === 'review');
+  assert.equal(calls.length, 2); assert.equal(calls[1].upstreamWorkspacePath, '/retained/second');
+  assert.ok(!engine.getState().decisions.some((decision) => decision.title === 'Choose a coherent worktree handoff' && decision.status === 'open'));
+});
+
+test('holding the handoff of a paused task restores it to proposed rather than re-queuing it', async (t) => {
+  const { engine, calls } = await fixture(t, divergentWorktrees());
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => engine.getState().tasks[2].status === 'waiting');
+  await engine.dispatch({ type: 'task_action', taskId: 'combined', action: 'pause' });
+  await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), 'combined')!.id, optionId: 'handoff:hold' });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(engine.getState().tasks[2].status, 'proposed'); assert.equal(engine.getState().tasks[2].handoffWorkspacePath, undefined); assert.equal(calls.length, 0);
 });

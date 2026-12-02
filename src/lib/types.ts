@@ -49,6 +49,8 @@ export interface Task {
   evidence: Evidence[];
   artifact: string;
   workspacePath?: string;
+  /** Founder's choice from a "Choose a coherent worktree handoff" decision: the prerequisite worktree to continue in. */
+  handoffWorkspacePath?: string;
   createdAt: string;
   updatedAt: string;
 }

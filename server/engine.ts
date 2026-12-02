@@ -20,7 +20,7 @@ export class ActionError extends Error { constructor(message: string, readonly s
 const departmentIds = new Set(departments.map((department) => department.id));
 const providers = new Set<string>(PROVIDER_IDS);
 const terminal = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
-// Option ids of the "Choose a coherent worktree handoff" decision. A chosen worktree is recorded as the task's workspacePath.
+// Option ids of the "Choose a coherent worktree handoff" decision. A chosen worktree is recorded as the task's handoffWorkspacePath.
 const HANDOFF_HOLD = 'handoff:hold';
 const HANDOFF_WORKTREE = 'handoff:worktree:';
 function object(value: unknown): Record<string, unknown> {
@@ -284,8 +284,9 @@ export class WorkspaceEngine {
             // A worktree choice continues in that worktree; holding (or a free-text answer) parks the task instead of re-queuing it into the same block.
             if (handoff) for (const id of decision.taskIds) {
               const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue;
-              if (chosenParent && task.dependsOn.includes(chosenParent.id)) task.workspacePath = chosenParent.workspacePath;
-              else if (task.status === 'waiting') task.status = 'proposed';
+              if (chosenParent && task.dependsOn.includes(chosenParent.id)) { task.handoffWorkspacePath = chosenParent.workspacePath; continue; }
+              delete task.handoffWorkspacePath;
+              if (task.status === 'waiting') task.status = 'proposed';
               else if (task.status === 'paused') this.data.pausedFrom[id] = 'proposed';
             }
             for (const id of decision.taskIds) { const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue; task.requiresDirection = this.directionOpen(state, task); if (task.status === 'paused' && !task.requiresDirection) { task.status = this.data.pausedFrom[id] ?? 'queued'; delete this.data.pausedFrom[id]; } if (!task.requiresDirection) task.missionRevision = state.company.missionRevision; task.updatedAt = this.time(); }
@@ -377,7 +378,8 @@ export class WorkspaceEngine {
         const parents = task.dependsOn.map((id) => state.tasks.find((item) => item.id === id)!);
         const cliParents = parents.filter((item) => item.runType === 'cli');
         const workspaces = [...new Set(cliParents.map((item) => item.workspacePath))];
-        const chosen = task.workspacePath && workspaces.includes(task.workspacePath) ? task.workspacePath : undefined;
+        // Compare against the parents' recorded strings, not task.workspacePath, which holds the provider's canonical path after a run.
+        const chosen = task.handoffWorkspacePath && workspaces.includes(task.handoffWorkspacePath) ? task.handoffWorkspacePath : undefined;
         if (!chosen && (workspaces.length > 1 || workspaces.some((path) => !path))) {
           const options = workspaces.flatMap((path) => {
             const sources = cliParents.filter((item) => item.workspacePath === path); if (!path || !sources.length) return [];
