@@ -90,6 +90,8 @@ Founder answers are stored separately from recent conversation and included in s
 
 ## Development checks
 
+See the [architecture and codebase guide](docs/ARCHITECTURE.md) for how the server, engine, providers and interface fit together.
+
 ```sh
 npm test
 npm run build
