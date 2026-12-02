@@ -8,6 +8,7 @@ import type { PersistedWorkspace } from './store.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 import { HANDOFF_WORKTREE, sharedWorktreeTasks, worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
+import { fenceToReopen } from '../src/lib/code-fences.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
@@ -29,13 +30,16 @@ const HANDOFF_HOLD = 'handoff:hold';
 // Bounds on the live record, which every dispatch clones and every save rewrites. Retained worktrees, evidence and decisions are not clipped.
 export const ARTIFACT_RETAINED_CHARS = 1_000_000;
 export const MESSAGES_RETAINED_LIMIT = 500;
-const CLIPPED_ARTIFACT = /^\[Earlier output clipped: (\d+) earlier characters were removed to keep this record bounded; the most recent output follows\. Retained worktrees and evidence are not affected\.\]\n\n/;
+const CLIPPED_ARTIFACT = /^\[Earlier output clipped: (\d+) earlier characters were removed to keep this record bounded; the most recent output follows\. Retained worktrees and evidence are not affected\.(?:\]\n\n| The clip fell inside a code block, which is reopened below\.\]\n\n([^\n]*\n))/;
 // Keeps the most recent ARTIFACT_RETAINED_CHARS characters of an artifact behind one marker. The marker's count includes characters clipped earlier.
+// When the clipped text leaves a code block open, the marker reopens it with a fence line, so the retained text renders as code where it did before.
 function boundArtifact(artifact: string): string {
   const marker = CLIPPED_ARTIFACT.exec(artifact), text = marker ? artifact.slice(marker[0].length) : artifact;
   if (text.length <= ARTIFACT_RETAINED_CHARS) return artifact;
   let start = text.length - ARTIFACT_RETAINED_CHARS; const code = text.charCodeAt(start); if (code >= 0xdc00 && code <= 0xdfff) start++; // never start inside a surrogate pair
-  return `[Earlier output clipped: ${(marker ? Number(marker[1]) : 0) + start} earlier characters were removed to keep this record bounded; the most recent output follows. Retained worktrees and evidence are not affected.]\n\n${text.slice(start)}`;
+  // A fence an earlier marker reopened still opens the text after it, but it is not output: it is neither counted nor kept as output.
+  const reopened = marker?.[2] ?? '', fence = fenceToReopen(reopened + text, reopened.length + start);
+  return `[Earlier output clipped: ${(marker ? Number(marker[1]) : 0) + start} earlier characters were removed to keep this record bounded; the most recent output follows. Retained worktrees and evidence are not affected.${fence === null ? ']\n\n' : ` The clip fell inside a code block, which is reopened below.]\n\n${fence}\n`}${text.slice(start)}`;
 }
 // Appends bound what they add. This bounds existing artifacts and the conversation, as an older version may have saved them, when the workspace opens; open always saves.
 function boundState(state: WorkspaceState): void { for (const task of state.tasks) task.artifact = boundArtifact(task.artifact); state.messages = state.messages.slice(-MESSAGES_RETAINED_LIMIT); }

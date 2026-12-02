@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { lstat, mkdtemp, readdir, readFile, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
 import { checkProviders, runCommand, runProviderTask } from '../server/providers.ts';
 import type { CommandRunner, ProviderTaskInput, ProviderTaskResult } from '../server/providers.ts';
@@ -38,6 +38,20 @@ async function cleanup(path: string, result?: ProviderTaskResult): Promise<void>
     await rm(dirname(result.workspacePath), { recursive: true, force: true });
   }
   await rm(path, { recursive: true, force: true });
+}
+
+// Points tmpdir() at a fresh directory while `work` runs, so a test sees everything a provider run leaves there.
+async function withTemporaryDirectory(work: (temporary: string) => Promise<void>): Promise<void> {
+  const temporary = await realpath(await mkdtemp(join(tmpdir(), 'startup-adapter-tmpdir-')));
+  const previous = process.env.TMPDIR; process.env.TMPDIR = temporary;
+  try { await work(temporary); } finally {
+    if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
+    await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+async function registeredWorktrees(repo: string): Promise<string[]> {
+  return (await runCommand('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: repo })).stdout.split('\0').filter(item => item.startsWith('worktree ')).map(item => item.slice('worktree '.length));
 }
 
 test('native authentication detection returns only sanitized status, never native account metadata', async () => {
@@ -343,6 +357,114 @@ test('a failed worktree add reports no workspace path for a worktree that does n
     assert.equal(executions, 0);
   } finally {
     if (attempted) await rm(dirname(attempted), { recursive: true, force: true });
+    await cleanup(path);
+  }
+});
+
+test('a failed, interrupted or thrown worktree add removes the empty temporary directory it created and nothing else', async () => {
+  const path = await repository(true);
+  try {
+    await withTemporaryDirectory(async (temporary) => {
+      const other = await mkdtemp(join(temporary, 'startup-team-task-'));
+      await writeFile(join(temporary, 'unrelated.txt'), 'Kept.');
+      const controller = new AbortController();
+      const attempted: string[] = [];
+      let executions = 0;
+      const ordinary = providerRunner(async () => { executions++; return { exitCode: 0, stdout: '', stderr: '' }; });
+      const runner: CommandRunner = async (command, args, options) => {
+        if (command !== 'git' || !args.includes('add')) return ordinary(command, args, options);
+        attempted.push(args[args.indexOf('--detach') + 1]);
+        if (attempted.length === 1) return { exitCode: 128, stdout: '', stderr: 'fatal: fixture worktree add failure' };
+        if (attempted.length === 2) { controller.abort(); return runCommand(command, args, options); }
+        throw new Error('fixture runner failure');
+      };
+      const failed = await runProviderTask(input(path, runner));
+      const interrupted = await runProviderTask({ ...input(path, runner), signal: controller.signal });
+      const thrown = await runProviderTask(input(path, runner));
+      assert.match(failed.error ?? '', /could not create an isolated worktree/);
+      assert.equal(interrupted.interrupted, true);
+      assert.match(interrupted.error ?? '', /could not create an isolated worktree/);
+      assert.match(thrown.error ?? '', /Task runner failed/);
+      for (const result of [failed, interrupted, thrown]) { assert.equal(result.workspacePath, undefined); assert.deepEqual(result.evidence, []); }
+      assert.equal(attempted.length, 3);
+      for (const workspace of attempted) assert.equal(dirname(dirname(workspace)), temporary);
+      assert.deepEqual((await readdir(temporary)).sort(), [basename(other), 'unrelated.txt'].sort(), 'only the directories these runs created are removed');
+      assert.equal(executions, 0);
+    });
+    assert.deepEqual(await registeredWorktrees(path), [await realpath(path)]);
+    assert.equal((await runCommand('git', ['status', '--porcelain'], { cwd: path })).stdout, '');
+  } finally { await cleanup(path); }
+});
+
+test('a worktree Git created before its add failed is removed through Git at that exact path, then its empty directory', async () => {
+  const path = await repository(true);
+  const gitCalls: { args: string[]; cwd?: string }[] = [];
+  try {
+    await withTemporaryDirectory(async (temporary) => {
+      let attempted: string | undefined;
+      const ordinary = providerRunner(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+      const runner: CommandRunner = async (command, args, options) => {
+        if (command === 'git') gitCalls.push({ args, cwd: options?.cwd });
+        if (command !== 'git' || !args.includes('add')) return ordinary(command, args, options);
+        attempted = args[args.indexOf('--detach') + 1];
+        // Git creates and registers the worktree, but the add is reported as timed out.
+        assert.equal((await runCommand(command, args, options)).exitCode, 0);
+        return { exitCode: null, stdout: '', stderr: '', timedOut: true };
+      };
+      const result = await runProviderTask(input(path, runner));
+      assert.ok(attempted);
+      assert.match(result.error ?? '', /could not create an isolated worktree/);
+      assert.equal(result.workspacePath, undefined);
+      assert.deepEqual(gitCalls.at(-1), { args: ['-c', 'core.fsmonitor=false', 'worktree', 'remove', '--force', attempted], cwd: path });
+      assert.deepEqual(await readdir(temporary), [], 'the worktree and its mkdtemp directory are gone');
+      assert.ok(result.evidence?.some(item => item.label === 'Partly created worktree removed' && item.detail.includes(attempted!)));
+    });
+    assert.deepEqual(await registeredWorktrees(path), [await realpath(path)], 'its registration is gone and the checkout remains');
+    assert.match(await readFile(join(path, 'README.md'), 'utf8'), /^# Test project/);
+    assert.equal((await runCommand('git', ['status', '--porcelain'], { cwd: path })).stdout, '');
+  } finally { await cleanup(path); }
+});
+
+test('a failed add keeps and reports a locked worktree, a symlink to another worktree and files it did not create', async () => {
+  const path = await repository(true);
+  const foreignParent = await realpath(await mkdtemp(join(tmpdir(), 'startup-team-task-'))), foreign = join(foreignParent, 'workspace');
+  try {
+    assert.equal((await runCommand('git', ['worktree', 'add', '--detach', foreign, 'HEAD'], { cwd: path })).exitCode, 0);
+    await writeFile(join(foreign, 'unmerged.txt'), 'Foreign work.');
+    await withTemporaryDirectory(async (temporary) => {
+      const attempted: string[] = [], removals: string[][] = [];
+      const ordinary = providerRunner(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+      const runner: CommandRunner = async (command, args, options) => {
+        if (command === 'git' && args.includes('remove')) removals.push(args);
+        if (command !== 'git' || !args.includes('add')) return ordinary(command, args, options);
+        const workspace = args[args.indexOf('--detach') + 1];
+        attempted.push(workspace);
+        if (attempted.length === 1) {
+          // Git stopped while the worktree still held its "initializing" lock.
+          assert.equal((await runCommand(command, args, options)).exitCode, 0);
+          assert.equal((await runCommand('git', ['worktree', 'lock', '--reason', 'initializing', workspace], { cwd: path })).exitCode, 0);
+        } else if (attempted.length === 2) await symlink(foreign, workspace);
+        else await writeFile(join(dirname(workspace), 'note.txt'), 'Not created by Git.');
+        return { exitCode: 128, stdout: '', stderr: 'fatal: fixture worktree add failure' };
+      };
+      const results = [await runProviderTask(input(path, runner)), await runProviderTask(input(path, runner)), await runProviderTask(input(path, runner))];
+      for (const [index, result] of results.entries()) {
+        assert.match(result.error ?? '', /could not create an isolated worktree/, 'cleanup never replaces the add failure');
+        assert.equal(result.workspacePath, undefined);
+        assert.ok(result.evidence?.some(item => item.label === 'Failed worktree add left files' && item.detail.includes(dirname(attempted[index]))), `run ${index + 1} reports what it kept`);
+      }
+      assert.deepEqual(removals, [['-c', 'core.fsmonitor=false', 'worktree', 'remove', '--force', attempted[0]]], 'Git is asked to remove only the directory at the attempted path');
+      assert.ok((await lstat(attempted[0])).isDirectory(), 'the locked worktree is kept');
+      assert.ok((await lstat(attempted[1])).isSymbolicLink(), 'the symlink is kept');
+      assert.equal(await readFile(join(dirname(attempted[2]), 'note.txt'), 'utf8'), 'Not created by Git.');
+      assert.deepEqual((await readdir(temporary)).sort(), attempted.map(item => basename(dirname(item))).sort());
+      assert.ok((await registeredWorktrees(path)).includes(attempted[0]));
+    });
+    assert.equal(await readFile(join(foreign, 'unmerged.txt'), 'utf8'), 'Foreign work.', 'the worktree the symlink names is untouched');
+    const listed = await registeredWorktrees(path);
+    assert.ok(listed.includes(foreign) && listed.includes(await realpath(path)));
+  } finally {
+    await rm(foreignParent, { recursive: true, force: true });
     await cleanup(path);
   }
 });

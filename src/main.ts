@@ -5,6 +5,7 @@ import { decisionImpact, describeHandoff, inferTaskStage, renderMissionMap } fro
 import { LIMITS } from './lib/limits';
 import { PROVIDER_IDS, providerLabels } from './lib/provider-labels';
 import { sharedWorktreeTasks, worktreeRemovalBlocker } from './lib/worktrees';
+import { FENCE_LINE } from './lib/code-fences';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 type View = 'overview' | 'mission' | 'timeline' | 'office' | 'department' | 'team' | 'settings';
@@ -472,7 +473,7 @@ function renderDocument(text: string): string {
   let list = false;
   const closeList = (): void => { if (list) { output.push('</ul>'); list = false; } };
   for (const line of text.split('\n')) {
-    if (/^\s*```/.test(line)) { closeList(); if (code) { output.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`); code = null; } else code = []; continue; }
+    if (FENCE_LINE.test(line)) { closeList(); if (code) { output.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`); code = null; } else code = []; continue; }
     if (code) { code.push(line); continue; }
     const heading = /^(#{1,4})\s+(.+)$/.exec(line);
     const item = /^\s*[-*]\s+(.+)$/.exec(line);

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { lstat, mkdtemp, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rmdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -269,6 +269,30 @@ async function snapshotWorkspace(path: string, runner: CommandRunner, existingDi
   } catch { return null; }
 }
 
+/**
+ * After a failed, interrupted or thrown `git worktree add`, which records no workspacePath for remove_worktree to reach, removes only what this
+ * run created: a worktree Git registered at exactly `workspace` (through Git), then the mkdtemp `directory` if it is empty. Anything else is kept
+ * and reported. Never throws, so the add failure stays what the run reports.
+ */
+async function discardFailedAdd(directory: string, workspace: string, repoPath: string, runner: CommandRunner): Promise<Evidence | null> {
+  const kept = (what: string) => evidence('Failed worktree add left files', `${what} was kept in ${directory}. No workspace was recorded for it, so the workbench cannot remove it; check git worktree list in the connected repository before removing it by hand.`, 'command');
+  let removedWorktree = false;
+  try {
+    const entry = await lstat(workspace).catch((error: unknown) => { if (missingPath(error)) return null; throw error; });
+    // lstat refuses a symlink, which Git would resolve to the worktree it names. Git itself refuses the checkout and any path it did not register.
+    if (entry && !entry.isDirectory()) return kept(`Something other than a worktree directory at ${workspace}`);
+    if (entry) {
+      // Runs without the task's abort signal, which may be what stopped the add.
+      const removed = await runner('git', ['-c', 'core.fsmonitor=false', 'worktree', 'remove', '--force', workspace], { cwd: repoPath, timeoutMs: 30_000, outputLimitBytes: 65_536 }).catch(() => null);
+      if (!removed || removed.exitCode !== 0 || removed.timedOut || removed.interrupted) return kept(`A worktree Git partly created at ${workspace}`);
+      removedWorktree = true;
+    }
+  } catch { return kept(`Whatever Git left at ${workspace}`); }
+  // rmdir removes only an empty directory and never follows a symlink.
+  try { await rmdir(directory); } catch (error) { if (!missingPath(error)) return kept(removedWorktree ? `Git removed the worktree it had partly created at ${workspace}, but other content` : 'Other content'); }
+  return removedWorktree ? evidence('Partly created worktree removed', `Git removed the worktree it had partly created at ${workspace} before the add failed, then its empty temporary directory was removed.`, 'command') : null;
+}
+
 /** Creates a retained, detached worktree; the original checkout is never used for agent edits. */
 export async function runProviderTask(input: ProviderTaskInput): Promise<ProviderTaskResult> {
   const runner = withCwdCheck(input.commandRunner ?? runCommand);
@@ -306,7 +330,9 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       // Record the canonical path, as for an inherited worktree, so one worktree has one spelling even when tmpdir() is a symlink (/var on macOS).
       const directory = await realpath(await mkdtemp(join(tmpdir(), 'startup-team-task-')));
       const createdWorkspace: string = join(directory, 'workspace');
-      const added = await runner('git', ['-c', 'core.hooksPath=' + join(directory, 'disabled-hooks'), 'worktree', 'add', '--detach', createdWorkspace, 'HEAD'], gitOptions);
+      let added: CommandResult | undefined;
+      try { added = await runner('git', ['-c', 'core.hooksPath=' + join(directory, 'disabled-hooks'), 'worktree', 'add', '--detach', createdWorkspace, 'HEAD'], gitOptions); }
+      finally { if (added?.exitCode !== 0) { const cleanup = await discardFailedAdd(directory, createdWorkspace, input.repoPath, runner); if (cleanup) records.push(cleanup); } }
       if (added.exitCode !== 0) return failure('Git could not create an isolated worktree. Check worktree permissions and repository configuration.');
       // Report the path only once Git has created the worktree, so a failed add never records a missing workspace.
       workspacePath = createdWorkspace;
