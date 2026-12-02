@@ -280,6 +280,9 @@ test('a scheduled inspection whose error cannot be saved stays visible in memory
   assert.equal(emitted.at(-1)?.runtime.error, state.runtime.error);
   store.save = save; await engine.tick();
   assert.equal(engine.getState().runtime.nextCycleAt, state.runtime.nextCycleAt, 'no inspection runs again before the backed-off cycle');
+  await engine.dispatch({ type: 'send_message', text: 'Disk space is back.' });
+  assert.equal((await store.load()).live.runtime.error, 'No space left on device.', 'the saved error does not claim it could not be saved');
+  assert.equal(engine.getState().runtime.error, 'No space left on device.');
 });
 
 function divergentWorktrees(run?: EngineAdapters['runProviderTask']) {

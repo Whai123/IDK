@@ -23,8 +23,9 @@ const terminal = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
 // Option ids of the "Choose a coherent worktree handoff" decision. A chosen worktree is recorded as the task's handoffWorkspacePath.
 const HANDOFF_HOLD = 'handoff:hold';
 const HANDOFF_WORKTREE = 'handoff:worktree:';
-// Every server start re-checks providers, which changes their checkedAt; that alone is not a workspace change worth a checkpoint.
-function checkpointView(state: WorkspaceState): string { return JSON.stringify({ ...state, providers: state.providers?.map(({ checkedAt: _checkedAt, ...provider }) => provider) }); }
+// Every server start re-checks providers, which changes their checkedAt, and re-arms the inspection schedule that close() cleared.
+// Neither alone is a workspace change worth a checkpoint; every action that changes the schedule also changes config, lastCycleAt or error.
+function checkpointView(state: WorkspaceState): string { return JSON.stringify({ ...state, providers: state.providers?.map(({ checkedAt: _checkedAt, ...provider }) => provider), runtime: { ...state.runtime, nextCycleAt: null } }); }
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ActionError('Expected a JSON object.');
   return value as Record<string, unknown>;
@@ -97,6 +98,9 @@ export class WorkspaceEngine {
   private closed = false;
   private job: { taskId: string; controller: AbortController; invalidated: boolean; promise: Promise<void> | null } | null = null;
   private persisted: Record<'demo' | 'live', WorkspaceState>;
+  // Reports of live changes that could not be saved. getState() shows them with the live error, but they are never saved:
+  // the next successful save also saves those changes, so it clears them.
+  private unsaved = new Set<string>();
   private constructor(private data: PersistedWorkspace, readonly store: WorkspaceStore, private adapters: EngineAdapters, private now: () => Date) { this.persisted = { demo: structuredClone(data.demo), live: structuredClone(data.live) }; }
 
   static async open(store: WorkspaceStore, adapters: EngineAdapters, options: { now?: () => Date; scheduler?: boolean } = {}): Promise<WorkspaceEngine> {
@@ -121,7 +125,11 @@ export class WorkspaceEngine {
     return engine;
   }
   private time(): string { return this.now().toISOString(); }
-  getState(): WorkspaceState { return structuredClone(this.data[this.data.activeMode]); }
+  getState(): WorkspaceState {
+    const state = structuredClone(this.data[this.data.activeMode]);
+    if (this.data.activeMode === 'live' && this.unsaved.size) state.runtime.error = [state.runtime.error, ...this.unsaved].filter(Boolean).join(' ');
+    return state;
+  }
   getHistory(): HistoryResponse {
     const history = this.data.history?.[this.data.activeMode];
     return { entries: (history?.checkpoints ?? []).map(({ snapshot: _snapshot, ...entry }) => structuredClone(entry)), retainedLimit: HISTORY_RETAINED_LIMIT, droppedCount: history?.droppedCount ?? 0 };
@@ -142,13 +150,14 @@ export class WorkspaceEngine {
     for (const mode of ['demo', 'live'] as const) if (forceModes.includes(mode) || checkpointView(this.persisted[mode]) !== checkpointView(this.data[mode])) this.record(mode, kind, title, detail);
     try { await this.store.save(this.data); }
     catch (error) { this.data.history = before; throw error; }
+    this.unsaved.clear();
     this.persisted = { demo: structuredClone(this.data.demo), live: structuredClone(this.data.live) };
   }
-  // Saves a provider job's change. A failed save keeps the in-memory change (a provider run cannot be undone), reports it in
-  // runtime.error and logs it instead of rejecting, so the caller still emits and the job slot is released.
+  // Saves a provider job's change. A failed save keeps the in-memory change (a provider run cannot be undone), reports it with
+  // the live error until a later save succeeds and logs it instead of rejecting, so the caller still emits and the job slot is released.
   private async persistJob(kind: string, title: string, detail: string, change: string): Promise<void> {
     try { await this.persist(kind, title, detail); }
-    catch (error) { const live = this.data.live; live.runtime.error = [live.runtime.error, `${change} could not be saved: ${(error as Error).message}`].filter(Boolean).join(' '); console.error(`${title}: the change could not be saved.`, error); }
+    catch (error) { this.unsaved.add(`${change} could not be saved: ${(error as Error).message}`); console.error(`${title}: the change could not be saved.`, error); }
   }
   getTemplate(): TeamTemplate {
     const state = this.data[this.data.activeMode];
@@ -467,7 +476,7 @@ export class WorkspaceEngine {
           const live = this.data.live, message = (error as Error).message;
           live.runtime.error = message; live.runtime.nextCycleAt = new Date(this.now().getTime() + live.config.cycleSeconds * 1000).toISOString();
           try { await this.persist('inspection_error', 'Inspection error recorded', message); }
-          catch (saveError) { live.runtime.error = `${message} The error could not be saved: ${(saveError as Error).message}`; }
+          catch (saveError) { this.unsaved.add(`The error could not be saved: ${(saveError as Error).message}`); }
           this.emit();
         });
       }
