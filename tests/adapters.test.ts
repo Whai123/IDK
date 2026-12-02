@@ -340,7 +340,8 @@ test('a deleted inherited worktree is reported as missing, not as a missing nati
     await rm(result.workspacePath, { recursive: true, force: true });
     const missing = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: result.workspacePath });
     assert.doesNotMatch(missing.error ?? '', /native CLI/);
-    assert.match(missing.error ?? '', /prerequisite worktree no longer exists/);
+    assert.match(missing.error ?? '', /inherited task worktree does not exist/);
+    assert.equal(missing.upstreamMissing, true);
     assert.equal(missing.workspacePath, undefined);
     assert.equal(executions, 1);
   } finally {
@@ -378,4 +379,49 @@ test('a missing git executable is still reported as an unavailable native CLI', 
     assert.match(result.error ?? '', /required native CLI is unavailable/);
     assert.equal(result.workspacePath, undefined);
   } finally { await cleanup(path); }
+});
+
+test('a deleted connected repository is reported as missing, not as a missing native CLI', async () => {
+  const parent = await mkdtemp(join(tmpdir(), 'startup-adapter-test-'));
+  let executions = 0;
+  const runner = providerRunner(async () => { executions++; return { exitCode: 0, stdout: '', stderr: '' }; });
+  try {
+    const result = await runProviderTask(input(join(parent, 'moved-away'), runner));
+    assert.doesNotMatch(result.error ?? '', /native CLI/);
+    assert.match(result.error ?? '', /connected repository no longer exists/);
+    assert.equal(result.workspacePath, undefined);
+    assert.equal(result.upstreamMissing, undefined);
+    assert.equal(executions, 0);
+  } finally { await rm(parent, { recursive: true, force: true }); }
+});
+
+test('a worktree deleted while the provider runs is not reported as a missing native CLI or a retained worktree', async () => {
+  const path = await repository(true);
+  let created: string | undefined;
+  let inherited: ProviderTaskResult | undefined;
+  let deleteDuringRun = false;
+  const runner = providerRunner(async (_command, _args, options) => {
+    created = options?.cwd;
+    if (deleteDuringRun) await rm(options!.cwd!, { recursive: true, force: true });
+    return { exitCode: 0, stdout: '', stderr: '' };
+  });
+  try {
+    inherited = await runProviderTask(input(path, runner));
+    assert.ok(inherited.workspacePath);
+    deleteDuringRun = true;
+    const continued = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: inherited.workspacePath });
+    assert.doesNotMatch(continued.error ?? '', /native CLI/);
+    assert.match(continued.error ?? '', /inherited task worktree does not exist/);
+    assert.equal(continued.upstreamMissing, true);
+    assert.equal(continued.workspacePath, undefined);
+    const fresh = await runProviderTask(input(path, runner));
+    assert.doesNotMatch(fresh.error ?? '', /native CLI/);
+    assert.match(fresh.error ?? '', /isolated task worktree no longer exists/);
+    assert.equal(fresh.upstreamMissing, undefined);
+    assert.equal(fresh.workspacePath, undefined);
+  } finally {
+    await runCommand('git', ['worktree', 'prune'], { cwd: path });
+    if (created) await rm(dirname(created), { recursive: true, force: true });
+    await cleanup(path, inherited);
+  }
 });

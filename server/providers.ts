@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { lstat, mkdtemp, realpath } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -73,9 +73,23 @@ function missingPath(error: unknown): error is NodeJS.ErrnoException {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
 }
 
-// Only a spawn ENOENT (or an injected runner's ENOENT without a syscall) is a missing executable; filesystem errors name their own syscall, such as realpath or mkdtemp. Node also reports a missing spawn cwd as spawn ENOENT.
+// Only a spawn ENOENT (or an injected runner's ENOENT without a syscall) is a missing executable; filesystem errors name their own syscall, such as realpath or mkdtemp. Node also reports a missing spawn cwd as spawn ENOENT, which withCwdCheck separates.
 function missingExecutable(error: unknown): boolean {
   return missingPath(error) && String(error.syscall ?? 'spawn').startsWith('spawn');
+}
+
+class MissingDirectoryError extends Error {
+  constructor(readonly path: string) { super(`Directory does not exist: ${path}`); }
+}
+
+/** On a spawn ENOENT, checks the cwd so a deleted directory is not reported as a missing executable. */
+function withCwdCheck(runner: CommandRunner): CommandRunner {
+  return async (command, args, options) => {
+    try { return await runner(command, args, options); } catch (error) {
+      if (missingExecutable(error) && options?.cwd && await stat(options.cwd).then(() => false, (statError: unknown) => missingPath(statError))) throw new MissingDirectoryError(options.cwd);
+      throw error;
+    }
+  };
 }
 
 // Native CLI arguments per provider. Keyed by ProviderId so a new provider fails type-checking until it is wired up here.
@@ -144,6 +158,8 @@ export interface ProviderTaskResult extends CommandResult {
   blockedReason?: string;
   /** Includes tracked diffs and untracked file metadata; true also means comparison was incomplete. */
   worktreeChanged?: boolean;
+  /** The upstreamWorkspacePath worktree does not exist, so a caller can stop offering it. */
+  upstreamMissing?: boolean;
 }
 
 function evidence(label: string, detail: string, kind: Evidence['kind'], source: Evidence['source'] = 'observed'): Evidence {
@@ -255,10 +271,11 @@ async function snapshotWorkspace(path: string, runner: CommandRunner, existingDi
 
 /** Creates a retained, detached worktree; the original checkout is never used for agent edits. */
 export async function runProviderTask(input: ProviderTaskInput): Promise<ProviderTaskResult> {
-  const runner = input.commandRunner ?? runCommand;
+  const runner = withCwdCheck(input.commandRunner ?? runCommand);
   const records: Evidence[] = [];
   let workspacePath: string | undefined;
   const failure = (error: string): ProviderTaskResult => ({ exitCode: null, stdout: '', stderr: '', error, workspacePath, evidence: records, worktreeChanged: workspacePath ? true : undefined, interrupted: input.signal?.aborted ?? false });
+  const upstreamMissing = (error: string): ProviderTaskResult => ({ ...failure(error), upstreamMissing: true });
   try {
     if (!Object.hasOwn(RUN_ARGS, input.provider)) return failure('Unsupported provider.');
     if (input.signal?.aborted) return failure('Task interrupted before launch.');
@@ -273,7 +290,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     let baseRevision = revision.stdout.trim();
     if (input.upstreamWorkspacePath) {
       const candidateWorkspace = await realpath(input.upstreamWorkspacePath).catch((error: unknown) => { if (missingPath(error)) return null; throw error; });
-      if (candidateWorkspace === null) return failure('The prerequisite worktree no longer exists. It may have been removed outside this workspace; no provider was started.');
+      if (candidateWorkspace === null) return upstreamMissing('The inherited task worktree does not exist. It may have been removed outside this workspace; no provider was started.');
       if (candidateWorkspace === await realpath(input.repoPath)) return failure('The original checkout cannot be used as an inherited task workspace.');
       const originalCommon = await runner('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], gitOptions);
       const upstreamOptions = { ...gitOptions, cwd: candidateWorkspace };
@@ -320,6 +337,12 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       error: result.timedOut ? 'Provider task reached its time limit; partial work was retained.' : result.truncated ? 'Provider output reached its limit; partial work was retained.' : result.exitCode !== 0 && !result.interrupted ? 'Provider task did not exit successfully. Review its output and retained worktree.' : report?.invalidDirection ? 'Agent requested founder direction without a valid question and summary. Review its report before restarting the task.' : undefined,
     };
   } catch (error) {
+    if (error instanceof MissingDirectoryError) {
+      if (error.path === input.repoPath) return failure('The connected repository no longer exists at its recorded path. Reconnect it; no provider was started.');
+      // Every other cwd is the inherited worktree when there is one, or else the worktree this run created. Neither is reported once it is gone.
+      workspacePath = undefined;
+      return input.upstreamWorkspacePath ? upstreamMissing('The inherited task worktree does not exist. It may have been removed outside this workspace.') : failure('The isolated task worktree no longer exists. It may have been removed outside this workspace while the task ran.');
+    }
     return failure(missingExecutable(error) ? 'A required native CLI is unavailable on this server.' : missingPath(error) && error.syscall === 'mkdtemp' ? 'The temporary directory for isolated worktrees does not exist. Check TMPDIR on this server.' : missingPath(error) ? 'A file or directory the task runner needed no longer exists. Any created worktree was retained for inspection.' : 'Task runner failed. Any created worktree was retained for inspection.');
   }
 }

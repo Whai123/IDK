@@ -9,7 +9,7 @@ import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
-type ProviderResult = { exitCode: number | null; stdout: string; stderr: string; workspacePath?: string; interrupted?: boolean; timedOut?: boolean; truncated?: boolean; worktreeChanged?: boolean; evidence?: Evidence[]; error?: string; directionRequest?: { question: string; options?: { id: string; label: string; description: string }[]; recommendationId?: string }; blockedReason?: string };
+type ProviderResult = { exitCode: number | null; stdout: string; stderr: string; workspacePath?: string; interrupted?: boolean; timedOut?: boolean; truncated?: boolean; worktreeChanged?: boolean; upstreamMissing?: boolean; evidence?: Evidence[]; error?: string; directionRequest?: { question: string; options?: { id: string; label: string; description: string }[]; recommendationId?: string }; blockedReason?: string };
 export interface EngineAdapters {
   inspectRepository(path: string): Promise<Inspection>;
   checkProviders(): Promise<ProviderStatus[]>;
@@ -394,6 +394,7 @@ export class WorkspaceEngine {
   }
   private async runJob(job: NonNullable<WorkspaceEngine['job']>, taskId: string, agentId: string): Promise<void> {
     let input: Parameters<EngineAdapters['runProviderTask']>[0] | null = null;
+    let continuesOwnWorktree = false;
     try {
       await this.locked(async () => {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId); const agent = state.agents.find((item) => item.id === agentId);
@@ -417,6 +418,7 @@ export class WorkspaceEngine {
         const sharedMessages = structuredClone(state.messages);
         for (const parent of parents) sharedMessages.push({ id: randomUUID(), author: 'Accepted predecessor artifact', role: 'system', text: `${parent.title}\n${parent.artifact}\nWorkspace: ${parent.workspacePath ?? 'read-only inspection; no implementation worktree'}`, taskId: parent.id, source: 'live', createdAt: this.time() });
         const upstreamWorkspacePath = chosen ?? workspaces[0] ?? task.workspacePath;
+        continuesOwnWorktree = !workspaces.length && !!task.workspacePath;
         const rank = (decision: Decision) => decision.taskIds.includes(task.id) ? 0 : decision.departmentId === task.departmentId ? 1 : decision.departmentId === 'product' ? 2 : 3;
         const decisions = state.decisions.filter((decision) => decision.status === 'resolved').sort((a, b) => rank(a) - rank(b) || (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).map(({ id, title, answer, departmentId, taskIds, answeredAt }) => ({ id, title, answer, departmentId, taskIds, answeredAt }));
         input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal };
@@ -428,17 +430,21 @@ export class WorkspaceEngine {
       await this.locked(async () => {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId); if (!task) return;
         if (result.workspacePath) task.workspacePath = result.workspacePath;
-        const output = [result.stdout, result.stderr && `STDERR\n${result.stderr}`, result.error].filter(Boolean).join('\n\n').slice(0, 250000);
+        // The task's own retained worktree is gone (or was recorded by an earlier failed worktree add): forget it so the next Start creates a fresh one instead of failing on it again.
+        const forgetOwnWorktree = continuesOwnWorktree && !!result.upstreamMissing && task.workspacePath === input!.upstreamWorkspacePath;
+        if (forgetOwnWorktree) delete task.workspacePath;
+        const error = forgetOwnWorktree ? `${result.error ?? 'The inherited task worktree does not exist.'} It was this task's own retained worktree, so the record was cleared; start the task again to run it in a fresh worktree.` : result.error;
+        const output = [result.stdout, result.stderr && `STDERR\n${result.stderr}`, error].filter(Boolean).join('\n\n').slice(0, 250000);
         task.evidence.push(...(result.evidence ?? []));
         task.evidence.push({ id: randomUUID(), label: `${input!.provider} job result`, detail: `Exit code: ${result.exitCode ?? 'none'}. ${result.interrupted ? 'Interrupted.' : 'Provider output is not proof that tests passed.'}`, kind: 'command', source: 'agent', recordedAt: this.time() });
         task.artifact = [task.artifact, output].filter(Boolean).join('\n\n--- Native job output ---\n\n');
         if (!job.invalidated && task.status === 'running') {
-          const successful = result.exitCode === 0 && !result.interrupted && !result.timedOut && !result.truncated && !result.error;
+          const successful = result.exitCode === 0 && !result.interrupted && !result.timedOut && !result.truncated && !error;
           if (!successful) task.status = 'failed';
           else if (result.directionRequest) { task.status = 'waiting'; this.ask(state, task, 'The team needs your direction', result.directionRequest.question, result.directionRequest.options, result.directionRequest.recommendationId ?? null); }
           else if (result.blockedReason) { task.status = 'waiting'; this.ask(state, task, 'A provider job is blocked', result.blockedReason); }
           else task.status = 'review';
-          state.runtime.error = task.status === 'failed' ? result.error ?? (result.interrupted ? 'Provider job interrupted.' : `Provider job exited ${result.exitCode ?? 'without a result'}.`) : null;
+          state.runtime.error = task.status === 'failed' ? error ?? (result.interrupted ? 'Provider job interrupted.' : `Provider job exited ${result.exitCode ?? 'without a result'}.`) : null;
         }
         if (input!.upstreamWorkspacePath && result.worktreeChanged !== false) {
           for (const parent of state.tasks.filter((item) => task.dependsOn.includes(item.id) && item.status === 'done' && item.workspacePath === input!.upstreamWorkspacePath)) {

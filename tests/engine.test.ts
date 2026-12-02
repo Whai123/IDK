@@ -370,3 +370,29 @@ test('holding the handoff of a founder-paused task keeps it paused, then resumes
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(engine.getState().tasks[2].status, 'proposed'); assert.equal(calls.length, 0);
 });
+
+const missingWorktree = { exitCode: null, stdout: '', stderr: '', error: 'The inherited task worktree does not exist. It may have been removed outside this workspace; no provider was started.', upstreamMissing: true };
+
+test('a task whose own recorded worktree does not exist forgets it and runs in a fresh worktree on the next Start', async (t) => {
+  // Saved before failed worktree adds stopped being recorded: this path was never created.
+  const phantom = '/tmp/startup-team-task-legacy-never-created/workspace';
+  const { engine, calls } = await fixture(t, { tasks: [task('legacy', { status: 'failed', workspacePath: phantom })], run: async (input) => input.upstreamWorkspacePath ? missingWorktree : { exitCode: 0, stdout: 'Fresh draft', stderr: '', workspacePath: '/retained/fresh', worktreeChanged: true } });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await engine.dispatch({ type: 'task_action', taskId: 'legacy', action: 'start' });
+  await waitFor(() => calls.length === 1 && engine.getState().tasks[0].status === 'failed');
+  assert.equal(calls[0].upstreamWorkspacePath, phantom); assert.equal(engine.getState().tasks[0].workspacePath, undefined);
+  assert.match(engine.getState().runtime.error ?? '', /this task's own retained worktree, so the record was cleared; start the task again/);
+  assert.doesNotMatch(engine.getState().runtime.error ?? '', /prerequisite|native CLI/);
+  await engine.dispatch({ type: 'task_action', taskId: 'legacy', action: 'start' });
+  await waitFor(() => engine.getState().tasks[0].status === 'review');
+  assert.equal(calls.length, 2); assert.equal(calls[1].upstreamWorkspacePath, undefined);
+  assert.equal(engine.getState().tasks[0].workspacePath, '/retained/fresh');
+});
+
+test('a missing prerequisite worktree is not treated as the downstream task\'s own', async (t) => {
+  const { engine, calls } = await fixture(t, { tasks: [task('parent', { status: 'done', workspacePath: '/retained/parent' }), task('child', { status: 'queued', dependsOn: ['parent'] })], run: async () => missingWorktree });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => engine.getState().tasks[1].status === 'failed');
+  assert.equal(calls[0].upstreamWorkspacePath, '/retained/parent'); assert.equal(engine.getState().tasks[0].workspacePath, '/retained/parent');
+  assert.equal(engine.getState().runtime.error, missingWorktree.error);
+});
