@@ -126,6 +126,30 @@ test('an unfinished delivery handoff that has yet to inherit the worktree blocks
   assert.deepEqual(removals.map((item) => item.workspacePath), ['/retained/eng']);
 });
 
+test('a failed task cannot remove the worktree it continues from a done prerequisite, so it can still be retried there', async (t) => {
+  const { engine, removals, calls } = await fixture(t, { tasks: [task('engineering', { status: 'done', departmentId: 'engineering', workspacePath: '/retained/shared' }), task('qa', { status: 'failed', departmentId: 'engineering', dependsOn: ['engineering'], handoff: 'delivery', workspacePath: '/retained/shared' }), task('parent', { status: 'done', workspacePath: '/retained/inherited' }), task('follow', { status: 'failed', dependsOn: ['parent'], workspacePath: '/retained/inherited' })] });
+  const find = (id: string) => engine.getState().tasks.find((item) => item.id === id)!;
+  for (const [id, prerequisite, other] of [['qa', 'engineering', 'qa'], ['follow', 'parent', 'follow']]) {
+    // Removing it would clear the done prerequisite's record: a delivery handoff could never start again, and a follow-up would only be offered a hold.
+    await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: id }), refused(409, new RegExp(`^This task continues from the worktree of its done prerequisite “${prerequisite}”\\. .*could never be retried`)));
+    assert.match(worktreeRemovalBlocker(engine.getState(), find(id)) ?? '', /could never be retried/, 'the UI hides the control the server refuses');
+    await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: prerequisite }), refused(409, new RegExp(`Other tasks still use this worktree: “${other}”\\.`)));
+  }
+  assert.equal(removals.length, 0);
+  // The failed QA handoff is retried in the delivered worktree.
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await engine.dispatch({ type: 'task_action', taskId: 'qa', action: 'start' });
+  await waitFor(() => find('qa').status === 'review');
+  assert.equal(calls[0].upstreamWorkspacePath, '/retained/shared');
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: false } });
+  // Once the follow-up is dismissed, the worktree can be removed through either task.
+  await engine.dispatch({ type: 'task_action', taskId: 'follow', action: 'dismiss' });
+  assert.equal(worktreeRemovalBlocker(engine.getState(), find('follow')), null); assert.equal(worktreeRemovalBlocker(engine.getState(), find('parent')), null);
+  await engine.dispatch({ type: 'remove_worktree', taskId: 'follow' });
+  assert.deepEqual(removals.map((item) => item.workspacePath), ['/retained/inherited']);
+  assert.equal(find('parent').workspacePath, undefined); assert.equal(find('follow').workspacePath, undefined);
+});
+
 test('an open handoff decision that offers the worktree blocks its removal', async (t) => {
   const { engine, removals } = await fixture(t, { tasks: [task('first', { status: 'done', workspacePath: '/retained/first' }), task('second', { status: 'done', workspacePath: '/retained/second' }), task('combined', { status: 'queued', dependsOn: ['first', 'second'] })] });
   await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });

@@ -180,3 +180,26 @@ test('a worktree shared with done tasks can be removed; any other status of a re
   assert.match(worktreeRemovalBlocker(state, engineering) ?? '', /Other tasks still use this worktree: “Task verify”\./);
   verify.status = 'done'; assert.equal(worktreeRemovalBlocker(state, engineering), null);
 });
+
+test('a task that can still start again cannot remove the worktree it continues from a done prerequisite', () => {
+  const state = createState('live');
+  const item = (id: string, extra: Partial<Task> = {}): Task => ({ id, title: `Task ${id}`, description: 'Fixture.', departmentId: 'engineering', agentId: null, status: 'done', priority: 'medium', source: 'founder', runType: 'cli', missionRevision: 1, dependsOn: [], requiresDirection: false, evidence: [], artifact: '', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', ...extra });
+  const engineering = item('engineering', { workspacePath: '/retained/shared' }), qa = item('qa', { status: 'failed', workspacePath: '/retained/shared', dependsOn: ['engineering'], handoff: 'delivery' });
+  const parent = item('parent', { workspacePath: '/retained/inherited' }), follow = item('follow', { status: 'failed', workspacePath: '/retained/inherited', dependsOn: ['parent'] });
+  state.tasks = [engineering, qa, parent, follow];
+  // Removal clears the done prerequisite's record, after which the delivery handoff can never start and the follow-up is only offered a hold.
+  for (const active of ['failed', 'paused', 'waiting', 'proposed'] as const) {
+    qa.status = active; follow.status = active;
+    assert.equal(worktreeRemovalBlocker(state, qa), 'This task continues from the worktree of its done prerequisite “Task engineering”. Removing it clears that record too, so this task could never be retried. Dismiss this task first if it is no longer needed.', `a ${active} delivery handoff`);
+    assert.match(worktreeRemovalBlocker(state, follow) ?? '', /^This task continues from the worktree of its done prerequisite “Task parent”\./, `a ${active} follow-up`);
+    // Both directions agree: the done prerequisite cannot remove it either while its dependent still references it.
+    assert.match(worktreeRemovalBlocker(state, engineering) ?? '', /Other tasks still use this worktree: “Task qa”\./);
+    assert.match(worktreeRemovalBlocker(state, parent) ?? '', /Other tasks still use this worktree: “Task follow”\./);
+  }
+  // A task in review, done or dismissed never starts again, so it can remove the worktree; once it is dismissed, so can the prerequisite.
+  for (const closed of ['review', 'done', 'dismissed'] as const) { qa.status = closed; follow.status = closed; assert.equal(worktreeRemovalBlocker(state, qa), null, closed); assert.equal(worktreeRemovalBlocker(state, follow), null, closed); }
+  assert.equal(worktreeRemovalBlocker(state, engineering), null); assert.equal(worktreeRemovalBlocker(state, parent), null);
+  // A prerequisite that records a different worktree, or that is not done, is not affected by this removal.
+  qa.status = 'failed'; engineering.workspacePath = '/retained/other'; assert.equal(worktreeRemovalBlocker(state, qa), null);
+  engineering.workspacePath = '/retained/shared'; engineering.status = 'review'; assert.match(worktreeRemovalBlocker(state, qa) ?? '', /Other tasks still use this worktree: “Task engineering”\./);
+});

@@ -35,5 +35,9 @@ export function worktreeRemovalBlocker(state: WorkspaceState, task: Task, same: 
     || (item.handoff === 'delivery' && item.status !== 'done' && item.dependsOn.some((id) => owners.has(id)))
     || offering.some((decision) => decision.taskIds.includes(item.id))));
   if (others.length) return `Other tasks still use this worktree: ${others.map((item) => `“${item.title}”`).join(', ')}. It can be removed only when every other task that references it is done or dismissed, and none waits to inherit it or has an open handoff decision that offers it.`;
+  // The same holds for this task when it can still start again (it is not in review, done or dismissed) and continues from a done prerequisite whose
+  // own worktree this is: removal clears that prerequisite's record, after which a delivery handoff can never start and any other follow-up is only offered a hold.
+  const prerequisites = task.dependsOn.filter((id) => id !== task.id && owners.has(id)).map((id) => shared.find((item) => item.id === id)!);
+  if (!['review', 'done', 'dismissed'].includes(task.status) && prerequisites.length) return `This task continues from the worktree of its done prerequisite ${prerequisites.map((item) => `“${item.title}”`).join(', ')}. Removing it clears that record too, so this task could never be retried. Dismiss this task first if it is no longer needed.`;
   return null;
 }
