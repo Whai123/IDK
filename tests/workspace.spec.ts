@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import type { ActionResponse, HistoryCheckpoint, HistoryResponse, TeamTemplate, WorkspaceAction, WorkspaceState } from '../src/lib/types.ts';
+import { LIMITS } from '../src/lib/limits.ts';
 
 const apiUrl = 'http://127.0.0.1:4174';
 
@@ -479,4 +480,19 @@ test('historical workbench previews show captured HTML rather than the current a
   await page.getByTestId('mission-task-inspector').getByRole('button', { name: 'Open workbench', exact: true }).click();
   await page.getByRole('dialog').getByRole('tab', { name: 'App preview', exact: true }).click();
   await expect(page.frameLocator('iframe[title="Isolated app preview"]').getByRole('heading', { name: 'Current preview version', exact: true })).toBeVisible();
+});
+
+test('form controls accept only what the server accepts and provider labels come from one list', async ({ page }) => {
+  await page.goto('/');
+  await settings(page);
+  await expect(page.getByLabel('Company name', { exact: true })).toHaveAttribute('maxlength', String(LIMITS.companyNameChars));
+  await expect(page.getByLabel('Repository path', { exact: true })).toHaveAttribute('maxlength', String(LIMITS.repoPathChars));
+  await expect(page.getByLabel('Run interval (seconds)', { exact: true })).toHaveAttribute('max', String(LIMITS.cycleSecondsMax));
+  const providers = page.locator('.provider-card strong');
+  await expect(providers).toHaveText(['Claude Code', 'Codex']);
+  await mission(page);
+  await page.getByRole('button', { name: 'Create task', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog.getByLabel('Task title', { exact: true })).toHaveAttribute('maxlength', String(LIMITS.taskTitleChars));
+  await expect(dialog.getByLabel('Task description', { exact: true })).toHaveAttribute('maxlength', String(LIMITS.taskDescriptionChars));
 });

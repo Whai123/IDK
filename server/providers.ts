@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Agent, Decision, Evidence, Message, ProviderId, ProviderStatus, Task } from '../src/lib/types.ts';
+import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 
 export interface CommandInput {
   cwd?: string;
@@ -72,6 +73,13 @@ function missingExecutable(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
 }
 
+// Native CLI arguments per provider. Keyed by ProviderId so a new provider fails type-checking until it is wired up here.
+const AUTH_STATUS_ARGS: Record<ProviderId, string[]> = { codex: ['login', 'status'], claude: ['auth', 'status', '--json'] };
+const RUN_ARGS: Record<ProviderId, string[]> = {
+  codex: ['exec', '--json', '--sandbox', 'workspace-write', '--color', 'never', '-'],
+  claude: ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits'],
+};
+
 async function checkProvider(id: ProviderId, runner: CommandRunner): Promise<ProviderStatus> {
   const checkedAt = new Date().toISOString();
   try {
@@ -81,7 +89,7 @@ async function checkProvider(id: ProviderId, runner: CommandRunner): Promise<Pro
     return { id, installed: !missingExecutable(error), authenticated: null, detail: missingExecutable(error) ? 'CLI is not installed on this server.' : 'Could not inspect the CLI installation.', checkedAt };
   }
   try {
-    const status = await runner(id, id === 'codex' ? ['login', 'status'] : ['auth', 'status', '--json'], { timeoutMs: 8000, outputLimitBytes: 16_384 });
+    const status = await runner(id, AUTH_STATUS_ARGS[id], { timeoutMs: 8000, outputLimitBytes: 16_384 });
     if (status.timedOut || status.truncated || status.interrupted) return { id, installed: true, authenticated: null, detail: 'Native authentication status check did not finish.', checkedAt };
     let authenticated: boolean | null = null;
     if (id === 'codex') {
@@ -104,7 +112,7 @@ async function checkProvider(id: ProviderId, runner: CommandRunner): Promise<Pro
 }
 
 export async function checkProviders(runner: CommandRunner = runCommand): Promise<ProviderStatus[]> {
-  return Promise.all((['claude', 'codex'] as const).map(id => checkProvider(id, runner)));
+  return Promise.all(PROVIDER_IDS.map(id => checkProvider(id, runner)));
 }
 
 export interface ProviderTaskInput {
@@ -247,7 +255,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
   let workspacePath: string | undefined;
   const failure = (error: string): ProviderTaskResult => ({ exitCode: null, stdout: '', stderr: '', error, workspacePath, evidence: records, worktreeChanged: workspacePath ? true : undefined, interrupted: input.signal?.aborted ?? false });
   try {
-    if (input.provider !== 'claude' && input.provider !== 'codex') return failure('Unsupported provider.');
+    if (!Object.hasOwn(RUN_ARGS, input.provider)) return failure('Unsupported provider.');
     if (input.signal?.aborted) return failure('Task interrupted before launch.');
     const auth = await checkProvider(input.provider, runner);
     if (!auth.installed || auth.authenticated !== true) return failure(auth.detail);
@@ -280,10 +288,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     }
     records.push(evidence('Isolated task revision', `Base revision: ${baseRevision}\nWorktree: ${workspacePath}`, 'command'));
     const before = await snapshotWorkspace(workspacePath!, runner);
-    const args = input.provider === 'codex'
-      ? ['exec', '--json', '--sandbox', 'workspace-write', '--color', 'never', '-']
-      : ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits'];
-    const result = await runner(input.provider, args, {
+    const result = await runner(input.provider, RUN_ARGS[input.provider], {
       cwd: workspacePath, input: promptFor(input), signal: input.signal,
       timeoutMs: Math.min(Math.max(input.timeoutMs ?? 300_000, 1000), 3_600_000),
       outputLimitBytes: Math.min(Math.max(input.outputLimitBytes ?? 4 * 1024 * 1024, 1024), 8 * 1024 * 1024),

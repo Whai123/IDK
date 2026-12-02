@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { Agent, DepartmentId, Task, TaskStatus, WorkspaceState } from './lib/types.ts';
+import { providerLabels } from './lib/provider-labels.ts';
 
 export type OfficeSelection = { kind: 'agent' | 'department' | 'task'; id: string };
 export interface OfficeSceneController {
@@ -115,7 +116,7 @@ function makeDesk(resources: Resources, parent: THREE.Object3D, x: number, z: nu
 }
 
 function makeAvatar(resources: Resources, parent: THREE.Object3D, agent: Agent, x: number, z: number, index: number, color: string): THREE.Group {
-  const group = new THREE.Group(); group.position.set(x, 0, z + .82); group.userData.selection = { kind: 'agent', id: agent.id } satisfies OfficeSelection; group.userData.title = `${agent.name} · ${agent.role} · ${agent.provider === 'claude' ? 'Claude' : 'GPT / Codex'}`; parent.add(group);
+  const group = new THREE.Group(); group.position.set(x, 0, z + .82); group.userData.selection = { kind: 'agent', id: agent.id } satisfies OfficeSelection; group.userData.title = `${agent.name} · ${agent.role} · ${providerLabels[agent.provider].office}`; parent.add(group);
   const skin = ['#d3a181', '#edd0b1', '#a77559', '#d9b294'][index % 4];
   const hair = ['#435454', '#755644', '#474451', '#b18b64'][index % 4];
   const body = new THREE.Mesh(resources.geometry(new THREE.CapsuleGeometry(.23, .28, 4, 12)), resources.material(agent.enabled ? color : '#a9afac'));
@@ -134,8 +135,8 @@ function makeAvatar(resources: Resources, parent: THREE.Object3D, agent: Agent, 
     box(resources, group, [.16, .22, .22], [dx * .6, .48, -.08], '#455b61');
     box(resources, group, [.18, .085, .29], [dx * .6, .34, -.06], '#4c5e5e');
   }
-  const provider = box(resources, group, [.145, .145, .026], [.14, 1.02, .205], agent.provider === 'claude' ? '#e7ba98' : '#b7d5c9'); provider.rotation.z = .12;
-  const name = label(resources, agent.name, agent.enabled ? (agent.provider === 'claude' ? 'CLAUDE' : 'GPT / CODEX') : 'DISABLED', '#526662', 1.55, [0, 2.06, 0]); group.add(name);
+  const provider = box(resources, group, [.145, .145, .026], [.14, 1.02, .205], providerLabels[agent.provider].officeColor); provider.rotation.z = .12;
+  const name = label(resources, agent.name, agent.enabled ? providerLabels[agent.provider].officeBadge : 'DISABLED', '#526662', 1.55, [0, 2.06, 0]); group.add(name);
   return group;
 }
 

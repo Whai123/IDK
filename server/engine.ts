@@ -4,6 +4,8 @@ import type { ActionResponse, Agent, Decision, DepartmentId, Evidence, HistoryCh
 import { createState, departments, inferTaskStage } from './seed.ts';
 import { appendCheckpoint, createCheckpoint, HISTORY_RETAINED_LIMIT, WorkspaceStore } from './store.ts';
 import type { PersistedWorkspace } from './store.ts';
+import { LIMITS } from '../src/lib/limits.ts';
+import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
@@ -16,13 +18,16 @@ export interface EngineAdapters {
 export class ActionError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 
 const departmentIds = new Set(departments.map((department) => department.id));
-const providers = new Set(['claude', 'codex']);
+const providers = new Set<string>(PROVIDER_IDS);
 const terminal = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
+// Option ids of the "Choose a coherent worktree handoff" decision. A chosen worktree is recorded as the task's workspacePath.
+const HANDOFF_HOLD = 'handoff:hold';
+const HANDOFF_WORKTREE = 'handoff:worktree:';
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ActionError('Expected a JSON object.');
   return value as Record<string, unknown>;
 }
-function string(value: unknown, label: string, max = 4000, allowEmpty = false): string {
+function string(value: unknown, label: string, max: number, allowEmpty = false): string {
   if (typeof value !== 'string' || (!allowEmpty && !value.trim()) || value.length > max || value.includes('\0')) throw new ActionError(`${label} must be ${allowEmpty ? '' : 'nonempty '}text, at most ${max} characters.`);
   return value.trim();
 }
@@ -36,47 +41,47 @@ function keys(value: Record<string, unknown>, allowed: string[]): void { if (Obj
 export function validateTemplate(input: unknown): TeamTemplate {
   const template = object(input); keys(template, ['schemaVersion', 'name', 'mission', 'agents']);
   if (template.schemaVersion !== 1) throw new ActionError('Unsupported team template version.');
-  if (!Array.isArray(template.agents) || template.agents.length < 1 || template.agents.length > 100) throw new ActionError('A team template needs between 1 and 100 roles.');
-  return { schemaVersion: 1, name: string(template.name, 'Company name', 80), mission: string(template.mission, 'Mission', 4000, true), agents: template.agents.map((input) => {
+  if (!Array.isArray(template.agents) || template.agents.length < 1 || template.agents.length > LIMITS.agents) throw new ActionError(`A team template needs between 1 and ${LIMITS.agents} roles.`);
+  return { schemaVersion: 1, name: string(template.name, 'Company name', LIMITS.companyNameChars), mission: string(template.mission, 'Mission', LIMITS.missionChars, true), agents: template.agents.map((input) => {
     const agent = object(input); keys(agent, ['name', 'role', 'departmentId', 'provider', 'enabled']);
-    return { name: string(agent.name, 'Agent name', 80), role: string(agent.role, 'Agent role', 1000), departmentId: choice(agent.departmentId, departmentIds, 'department'), provider: choice(agent.provider, providers, 'provider') as Agent['provider'], enabled: bool(agent.enabled, 'enabled') };
+    return { name: string(agent.name, 'Agent name', LIMITS.agentNameChars), role: string(agent.role, 'Agent role', LIMITS.agentRoleChars), departmentId: choice(agent.departmentId, departmentIds, 'department'), provider: choice(agent.provider, providers, 'provider') as Agent['provider'], enabled: bool(agent.enabled, 'enabled') };
   }) };
 }
 
 export function validateAction(input: unknown): WorkspaceAction {
   const a = object(input);
   switch (a.type) {
-    case 'set_mission': keys(a, ['type', 'mission']); return { type: a.type, mission: string(a.mission, 'Mission') };
-    case 'rename_company': keys(a, ['type', 'name']); return { type: a.type, name: string(a.name, 'Company name', 80) };
-    case 'connect_repo': keys(a, ['type', 'path', 'mission']); return { type: a.type, path: string(a.path, 'Repository path', 4096), ...(a.mission === undefined ? {} : { mission: string(a.mission, 'Mission') }) };
+    case 'set_mission': keys(a, ['type', 'mission']); return { type: a.type, mission: string(a.mission, 'Mission', LIMITS.missionChars) };
+    case 'rename_company': keys(a, ['type', 'name']); return { type: a.type, name: string(a.name, 'Company name', LIMITS.companyNameChars) };
+    case 'connect_repo': keys(a, ['type', 'path', 'mission']); return { type: a.type, path: string(a.path, 'Repository path', LIMITS.repoPathChars), ...(a.mission === undefined ? {} : { mission: string(a.mission, 'Mission', LIMITS.missionChars) }) };
     case 'set_mode': keys(a, ['type', 'mode']); return { type: a.type, mode: choice(a.mode, new Set(['demo', 'live']), 'mode') };
     case 'reset_demo': case 'inspect_repo': case 'run_demo_cycle': keys(a, ['type']); return { type: a.type };
     case 'set_config': {
       keys(a, ['type', 'config']); const config = object(a.config); keys(config, ['paused', 'autoInspect', 'allowProviderRuns', 'cycleSeconds']);
       const result: Partial<RuntimeConfig> = {};
       for (const key of ['paused', 'autoInspect', 'allowProviderRuns'] as const) if (config[key] !== undefined) result[key] = bool(config[key], key);
-      if (config.cycleSeconds !== undefined) { if (!Number.isInteger(config.cycleSeconds) || (config.cycleSeconds as number) < 10 || (config.cycleSeconds as number) > 86400) throw new ActionError('cycleSeconds must be an integer between 10 and 86400.'); result.cycleSeconds = config.cycleSeconds as number; }
+      if (config.cycleSeconds !== undefined) { if (!Number.isInteger(config.cycleSeconds) || (config.cycleSeconds as number) < LIMITS.cycleSecondsMin || (config.cycleSeconds as number) > LIMITS.cycleSecondsMax) throw new ActionError(`cycleSeconds must be an integer between ${LIMITS.cycleSecondsMin} and ${LIMITS.cycleSecondsMax}.`); result.cycleSeconds = config.cycleSeconds as number; }
       return { type: a.type, config: result };
     }
-    case 'resolve_decision': keys(a, ['type', 'decisionId', 'optionId', 'answer']); if (a.optionId === undefined && a.answer === undefined) throw new ActionError('Choose an option or provide an answer.'); return { type: a.type, decisionId: string(a.decisionId, 'Decision ID', 200), ...(a.optionId === undefined ? {} : { optionId: string(a.optionId, 'Option ID', 200) }), ...(a.answer === undefined ? {} : { answer: string(a.answer, 'Answer') }) };
-    case 'task_action': keys(a, ['type', 'taskId', 'action']); return { type: a.type, taskId: string(a.taskId, 'Task ID', 200), action: choice(a.action, new Set(['start', 'pause', 'resume', 'dismiss', 'accept']), 'task action') };
+    case 'resolve_decision': keys(a, ['type', 'decisionId', 'optionId', 'answer']); if (a.optionId === undefined && a.answer === undefined) throw new ActionError('Choose an option or provide an answer.'); return { type: a.type, decisionId: string(a.decisionId, 'Decision ID', LIMITS.idChars), ...(a.optionId === undefined ? {} : { optionId: string(a.optionId, 'Option ID', LIMITS.idChars) }), ...(a.answer === undefined ? {} : { answer: string(a.answer, 'Answer', LIMITS.answerChars) }) };
+    case 'task_action': keys(a, ['type', 'taskId', 'action']); return { type: a.type, taskId: string(a.taskId, 'Task ID', LIMITS.idChars), action: choice(a.action, new Set(['start', 'pause', 'resume', 'dismiss', 'accept']), 'task action') };
     case 'create_task': {
       keys(a, ['type', 'title', 'description', 'departmentId', 'agentId', 'priority', 'dependsOn', 'requiresDirection']);
       let dependsOn: string[] | undefined;
-      if (a.dependsOn !== undefined) { if (!Array.isArray(a.dependsOn) || a.dependsOn.length > 100) throw new ActionError('dependsOn must contain at most 100 task IDs.'); dependsOn = a.dependsOn.map((id) => string(id, 'Dependency ID', 200)); if (new Set(dependsOn).size !== dependsOn.length) throw new ActionError('Dependencies must be unique.'); }
-      return { type: a.type, title: string(a.title, 'Task title', 160), description: string(a.description, 'Task description', 8000), departmentId: choice(a.departmentId, departmentIds, 'department'), ...(a.agentId === undefined ? {} : { agentId: string(a.agentId, 'Agent ID', 200) }), ...(a.priority === undefined ? {} : { priority: choice(a.priority, new Set(['high', 'medium', 'low'] as const), 'priority') }), ...(dependsOn === undefined ? {} : { dependsOn }), ...(a.requiresDirection === undefined ? {} : { requiresDirection: bool(a.requiresDirection, 'requiresDirection') }) };
+      if (a.dependsOn !== undefined) { if (!Array.isArray(a.dependsOn) || a.dependsOn.length > LIMITS.dependencies) throw new ActionError(`dependsOn must contain at most ${LIMITS.dependencies} task IDs.`); dependsOn = a.dependsOn.map((id) => string(id, 'Dependency ID', LIMITS.idChars)); if (new Set(dependsOn).size !== dependsOn.length) throw new ActionError('Dependencies must be unique.'); }
+      return { type: a.type, title: string(a.title, 'Task title', LIMITS.taskTitleChars), description: string(a.description, 'Task description', LIMITS.taskDescriptionChars), departmentId: choice(a.departmentId, departmentIds, 'department'), ...(a.agentId === undefined ? {} : { agentId: string(a.agentId, 'Agent ID', LIMITS.idChars) }), ...(a.priority === undefined ? {} : { priority: choice(a.priority, new Set(['high', 'medium', 'low'] as const), 'priority') }), ...(dependsOn === undefined ? {} : { dependsOn }), ...(a.requiresDirection === undefined ? {} : { requiresDirection: bool(a.requiresDirection, 'requiresDirection') }) };
     }
     case 'set_task_preview': {
       keys(a, ['type', 'taskId', 'html']);
-      const html = a.html === null ? null : string(a.html, 'HTML preview', 65536, true);
-      if (html !== null && Buffer.byteLength(html, 'utf8') > 65536) throw new ActionError('HTML preview must be at most 64 KiB.');
-      return { type: a.type, taskId: string(a.taskId, 'Task ID', 200), html };
+      const html = a.html === null ? null : string(a.html, 'HTML preview', LIMITS.previewHtmlBytes, true);
+      if (html !== null && Buffer.byteLength(html, 'utf8') > LIMITS.previewHtmlBytes) throw new ActionError(`HTML preview must be at most ${LIMITS.previewHtmlBytes / 1024} KiB.`);
+      return { type: a.type, taskId: string(a.taskId, 'Task ID', LIMITS.idChars), html };
     }
-    case 'send_message': keys(a, ['type', 'text']); return { type: a.type, text: string(a.text, 'Message', 8000) };
-    case 'add_agent': keys(a, ['type', 'name', 'role', 'departmentId', 'provider']); return { type: a.type, name: string(a.name, 'Agent name', 80), role: string(a.role, 'Role', 1000), departmentId: choice(a.departmentId, departmentIds, 'department'), provider: choice(a.provider, providers, 'provider') as Agent['provider'] };
+    case 'send_message': keys(a, ['type', 'text']); return { type: a.type, text: string(a.text, 'Message', LIMITS.messageChars) };
+    case 'add_agent': keys(a, ['type', 'name', 'role', 'departmentId', 'provider']); return { type: a.type, name: string(a.name, 'Agent name', LIMITS.agentNameChars), role: string(a.role, 'Role', LIMITS.agentRoleChars), departmentId: choice(a.departmentId, departmentIds, 'department'), provider: choice(a.provider, providers, 'provider') as Agent['provider'] };
     case 'update_agent': {
       keys(a, ['type', 'agentId', 'name', 'role', 'provider', 'enabled']);
-      return { type: a.type, agentId: string(a.agentId, 'Agent ID', 200), ...(a.name === undefined ? {} : { name: string(a.name, 'Agent name', 80) }), ...(a.role === undefined ? {} : { role: string(a.role, 'Role', 1000) }), ...(a.provider === undefined ? {} : { provider: choice(a.provider, providers, 'provider') as Agent['provider'] }), ...(a.enabled === undefined ? {} : { enabled: bool(a.enabled, 'enabled') }) };
+      return { type: a.type, agentId: string(a.agentId, 'Agent ID', LIMITS.idChars), ...(a.name === undefined ? {} : { name: string(a.name, 'Agent name', LIMITS.agentNameChars) }), ...(a.role === undefined ? {} : { role: string(a.role, 'Role', LIMITS.agentRoleChars) }), ...(a.provider === undefined ? {} : { provider: choice(a.provider, providers, 'provider') as Agent['provider'] }), ...(a.enabled === undefined ? {} : { enabled: bool(a.enabled, 'enabled') }) };
     }
     case 'import_template': keys(a, ['type', 'template']); return { type: a.type, template: validateTemplate(a.template) };
     default: throw new ActionError('Unknown workspace action.');
@@ -110,7 +115,7 @@ export class WorkspaceEngine {
     engine.data.demo.providers = structuredClone(live.providers);
     engine.refresh(live);
     await engine.persist(running.length ? 'recovery' : 'workspace_opened', running.length ? 'Interrupted work recovered' : 'Workspace opened', running.length ? live.runtime.error! : 'Provider availability was checked; no provider job was invoked.');
-    if (options.scheduler !== false) engine.timer = setInterval(() => { void engine.tick(); }, 1000);
+    if (options.scheduler !== false) engine.timer = setInterval(() => { engine.tick().catch((error: unknown) => { console.error('Scheduled workspace cycle failed:', error); }); }, 1000);
     return engine;
   }
   private time(): string { return this.now().toISOString(); }
@@ -271,8 +276,18 @@ export class WorkspaceEngine {
             const option = action.optionId ? decision.options.find((item) => item.id === action.optionId) : undefined;
             if (action.optionId && !option) throw new ActionError('Unknown decision option.');
             if (action.optionId === 'revise' && !action.answer) throw new ActionError('Explain the required revisions before releasing the team.');
+            const handoff = decision.options.some((item) => item.id === HANDOFF_HOLD);
+            const chosenParent = handoff && option?.id.startsWith(HANDOFF_WORKTREE) ? state.tasks.find((item) => item.id === option.id.slice(HANDOFF_WORKTREE.length)) : undefined;
+            if (handoff && option?.id.startsWith(HANDOFF_WORKTREE) && !chosenParent?.workspacePath) throw new ActionError('That prerequisite worktree is no longer available.', 409);
             decision.answer = [option?.label, action.answer].filter(Boolean).join(': '); decision.status = 'resolved'; decision.answeredAt = this.time();
             this.message(state, `Shared direction — ${decision.title}: ${decision.answer}`, 'founder', 'Founder');
+            // A worktree choice continues in that worktree; holding (or a free-text answer) parks the task instead of re-queuing it into the same block.
+            if (handoff) for (const id of decision.taskIds) {
+              const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue;
+              if (chosenParent && task.dependsOn.includes(chosenParent.id)) task.workspacePath = chosenParent.workspacePath;
+              else if (task.status === 'waiting') task.status = 'proposed';
+              else if (task.status === 'paused') this.data.pausedFrom[id] = 'proposed';
+            }
             for (const id of decision.taskIds) { const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue; task.requiresDirection = this.directionOpen(state, task); if (task.status === 'paused' && !task.requiresDirection) { task.status = this.data.pausedFrom[id] ?? 'queued'; delete this.data.pausedFrom[id]; } if (!task.requiresDirection) task.missionRevision = state.company.missionRevision; task.updatedAt = this.time(); }
             this.release(state); this.activity(state, 'Direction shared with the team', `${decision.title}: ${decision.answer}`, decision.departmentId); break;
           }
@@ -316,7 +331,7 @@ export class WorkspaceEngine {
           }
           case 'send_message': this.message(state, action.text, 'founder', 'Founder'); this.activity(state, 'Founder message saved', 'Added to the shared context for subsequent provider jobs. No model response has been generated.'); notice = 'Saved for the team. Agents receive this context on their next native job.'; break;
           case 'update_agent': { const agent = state.agents.find((item) => item.id === action.agentId); if (!agent) throw new ActionError('Unknown team role.', 404); const { type: _type, agentId: _agentId, ...changes } = action; Object.assign(agent, changes); this.activity(state, 'Team role updated', `${agent.name}: ${agent.role}. Changes apply to subsequent jobs.`, agent.departmentId); break; }
-          case 'add_agent': if (state.agents.length >= 100) throw new ActionError('A team can contain at most 100 roles.'); state.agents.push({ id: randomUUID(), name: action.name, role: action.role, departmentId: action.departmentId, provider: action.provider, enabled: true }); break;
+          case 'add_agent': if (state.agents.length >= LIMITS.agents) throw new ActionError(`A team can contain at most ${LIMITS.agents} roles.`); state.agents.push({ id: randomUUID(), name: action.name, role: action.role, departmentId: action.departmentId, provider: action.provider, enabled: true }); break;
           case 'import_template':
             if (this.job && state.mode === 'live') throw new ActionError('Pause the running job before replacing the team.', 409);
             state.company.name = action.template.name; this.mission(state, action.template.mission); state.agents = action.template.agents.map((agent) => ({ ...agent, id: randomUUID() }));
@@ -360,15 +375,22 @@ export class WorkspaceEngine {
         if (!task || !agent || task.status !== 'queued' || job.invalidated || this.closed || job.controller.signal.aborted) return;
         if (this.data.activeMode !== 'live' || state.config.paused || !state.config.allowProviderRuns || !state.company.repoPath || !agent.enabled || task.runType !== 'cli' || task.requiresDirection || this.directionOpen(state, task) || !this.dependenciesDone(state, task) || !this.taskMatchesRepo(state, task)) return;
         const parents = task.dependsOn.map((id) => state.tasks.find((item) => item.id === id)!);
-        const workspaces = [...new Set(parents.filter((item) => item.runType === 'cli').map((item) => item.workspacePath))];
-        if (workspaces.length > 1 || workspaces.some((path) => !path)) {
-          task.status = 'waiting'; this.ask(state, task, 'Choose a coherent worktree handoff', 'Accepted prerequisites have missing or different worktrees. Consolidate their changes into one worktree before continuing; this task will not silently inspect the unchanged checkout.');
+        const cliParents = parents.filter((item) => item.runType === 'cli');
+        const workspaces = [...new Set(cliParents.map((item) => item.workspacePath))];
+        const chosen = task.workspacePath && workspaces.includes(task.workspacePath) ? task.workspacePath : undefined;
+        if (!chosen && (workspaces.length > 1 || workspaces.some((path) => !path))) {
+          const options = workspaces.flatMap((path) => {
+            const sources = cliParents.filter((item) => item.workspacePath === path); if (!path || !sources.length) return [];
+            return [{ id: `${HANDOFF_WORKTREE}${sources[0].id}`, label: `Continue in the worktree from “${sources[0].title}”${sources.length > 1 ? ` and ${sources.length - 1} more` : ''}`, description: 'Run this task in that retained worktree. Changes that exist only in other prerequisites’ worktrees are not included; their reports are still shared as context.' }];
+          });
+          options.push({ id: HANDOFF_HOLD, label: 'Hold this task', description: 'Return it to proposed without running a provider. Start it again after deciding how to combine the prerequisite changes.' });
+          task.status = 'waiting'; this.ask(state, task, 'Choose a coherent worktree handoff', 'Accepted prerequisites have missing or different worktrees, and their changes are not combined automatically. Choose which retained worktree this task continues in, or hold it; it will not silently inspect the unchanged checkout.', options);
           await this.persist('handoff_blocked', 'Worktree handoff needs direction', 'Prerequisites have missing or different worktrees; no downstream provider was invoked.'); this.emit(); return;
         }
         task.status = 'running'; task.agentId = agent.id; task.updatedAt = this.time(); state.runtime.error = null; this.refresh(state);
         const sharedMessages = structuredClone(state.messages);
         for (const parent of parents) sharedMessages.push({ id: randomUUID(), author: 'Accepted predecessor artifact', role: 'system', text: `${parent.title}\n${parent.artifact}\nWorkspace: ${parent.workspacePath ?? 'read-only inspection; no implementation worktree'}`, taskId: parent.id, source: 'live', createdAt: this.time() });
-        const upstreamWorkspacePath = workspaces[0] ?? task.workspacePath;
+        const upstreamWorkspacePath = chosen ?? workspaces[0] ?? task.workspacePath;
         const rank = (decision: Decision) => decision.taskIds.includes(task.id) ? 0 : decision.departmentId === task.departmentId ? 1 : decision.departmentId === 'product' ? 2 : 3;
         const decisions = state.decisions.filter((decision) => decision.status === 'resolved').sort((a, b) => rank(a) - rank(b) || (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).map(({ id, title, answer, departmentId, taskIds, answeredAt }) => ({ id, title, answer, departmentId, taskIds, answeredAt }));
         input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal };
@@ -419,7 +441,17 @@ export class WorkspaceEngine {
     const state = this.data.live;
     if (!state.config.paused && state.config.autoInspect && state.company.repoPath && state.runtime.nextCycleAt && this.now().getTime() >= Date.parse(state.runtime.nextCycleAt)) {
       try { await this.dispatch({ type: 'inspect_repo' }); }
-      catch (error) { await this.locked(async () => { this.data.live.runtime.error = (error as Error).message; this.data.live.runtime.nextCycleAt = new Date(this.now().getTime() + this.data.live.config.cycleSeconds * 1000).toISOString(); await this.persist('inspection_error', 'Inspection error recorded', (error as Error).message); this.emit(); }); }
+      catch (error) {
+        // Record the failure and back off until the next cycle. If saving fails too (for example, the disk is full),
+        // keep the error and back-off in memory and still notify subscribers instead of rejecting out of the timer.
+        await this.locked(async () => {
+          const live = this.data.live, message = (error as Error).message;
+          live.runtime.error = message; live.runtime.nextCycleAt = new Date(this.now().getTime() + live.config.cycleSeconds * 1000).toISOString();
+          try { await this.persist('inspection_error', 'Inspection error recorded', message); }
+          catch (saveError) { live.runtime.error = `${message} The error could not be saved: ${(saveError as Error).message}`; }
+          this.emit();
+        });
+      }
     }
     this.pump();
   }

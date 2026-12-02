@@ -21,6 +21,8 @@ For user-facing behaviour, see the [README](../README.md), [WORKSPACE_VIEWS.md](
 | `src/mission-map.ts` | Pure functions: the UI's `inferTaskStage`, `describeHandoff`, `decisionImpact`, and the SVG/HTML string `renderMissionMap`. |
 | `src/office-scene.ts` | Three.js 3D office (`createOfficeScene` → `OfficeSceneController`). Lazy-loaded into its own chunk. |
 | `src/lib/types.ts` | **Shared wire types** used by server, client, scripts and tests (`WorkspaceState`, `Task`, `WorkspaceAction`, …). |
+| `src/lib/limits.ts` | `LIMITS`: input limits shared by `validateAction`/`validateTemplate`, the request body cap and the UI's form `maxlength`/`min`/`max` attributes. |
+| `src/lib/provider-labels.ts` | `providerLabels` (`Record<ProviderId, …>` display names, glyphs and office colours) and `PROVIDER_IDS`, used by the server's provider set and the UI. |
 | `src/styles.css` | Single dark theme; office and mission-map styles. |
 | `index.html` | `#app` mount point, meta CSP, `/src/main.ts` entry. |
 | `scripts/dev.mjs` | `npm run dev`: spawns the API (tsx, no watch) and Vite together, and stops both when either exits. |
@@ -214,7 +216,7 @@ Rules not shown in the diagram:
 
   Any throw restores `before`. The rollback cannot undo an `AbortController.abort()` that has already fired.
 - `persist()` records a checkpoint only for modes whose state actually changed, compared as JSON against `this.persisted`, or for modes it is forced to record. Switching `activeMode` alone records nothing.
-- **Persistence failures.** Only `dispatch` rolls back; `persist()` itself restores only `data.history`. If a save fails in a `runJob` phase, the in-memory task change (running, review, failed) stays, `emit()` is skipped, and memory and `workspace.json` diverge until a later save succeeds. The job's error-path save failure is swallowed by `.catch(() => {})`. In `tick()` the `inspection_error` persist is unguarded and `tick` runs as `void engine.tick()`, so a disk error during scheduled inspection becomes an unhandled rejection that can crash the server.
+- **Persistence failures.** Only `dispatch` rolls back; `persist()` itself restores only `data.history`. If a save fails in a `runJob` phase, the in-memory task change (running, review, failed) stays, `emit()` is skipped, and memory and `workspace.json` diverge until a later save succeeds. The job's error-path save failure is swallowed by `.catch(() => {})`. In `tick()`, if the `inspection_error` save also fails, the error (with the save failure appended) and the backed-off `nextCycleAt` stay in memory and are still emitted; the scheduler timer catches anything else `tick()` rejects with and logs it.
 
 **Dependencies and handoffs** (`dependenciesDone`):
 
@@ -224,8 +226,11 @@ Rules not shown in the diagram:
   - It needs an enabled engineering agent whose role matches `/quality|\bqa\b|test/i`.
   - It is deduplicated by `${repoPath}\0qa:${parentId}`.
   - The QA task is created **`queued`** with `handoff:'delivery'` and `stage:'verify'`, so it runs automatically in the parent's worktree.
-- **Worktree coherence.** At reservation, the engine collects the `workspacePath` values of all `cli` parents. If there is more than one distinct path, or any parent has none, the task goes to `waiting` with the decision "Choose a coherent worktree handoff", and the engine persists `handoff_blocked` without calling a provider.
-- **Upstream worktree.** It is `workspaces[0] ?? task.workspacePath`. That is how a re-run after direction continues in its own earlier worktree.
+- **Worktree coherence.** At reservation, the engine collects the `workspacePath` values of all `cli` parents. If there is more than one distinct path, or any parent has none, and the task's own `workspacePath` is not one of those paths, the task goes to `waiting` with the decision "Choose a coherent worktree handoff", and the engine persists `handoff_blocked` without calling a provider. Changes in different worktrees are never combined automatically.
+  - The decision offers one `handoff:worktree:<parentId>` option per distinct parent worktree, plus `handoff:hold`.
+  - Choosing a worktree sets the task's `workspacePath` to it; the next reservation accepts that choice and runs there.
+  - `handoff:hold`, or a free-text answer without an option, returns a `waiting` task to `proposed` (a `paused` one gets `pausedFrom: 'proposed'`) instead of re-queuing it into the same block.
+- **Upstream worktree.** It is the chosen path, else `workspaces[0]`, else `task.workspacePath`. That is how a re-run after direction continues in its own earlier worktree.
 - **Re-review.** If the job used an upstream worktree and `result.worktreeChanged !== false` (including `undefined`), every `done` parent that shares that path goes back to `review` with a `diff` evidence entry "Acceptance needs another review". This happens even for failed or invalidated jobs.
 
 **Decisions and direction gating.**
@@ -393,7 +398,7 @@ Errors are JSON `{error}`. `ActionError` and `ArtifactError` carry their own sta
 | `set_mode` | `mode` | Entering demo pauses the running live job |
 | `reset_demo` | — | Rebuilds the demo; live kept; forces a demo checkpoint |
 | `set_config` | `config: Partial<RuntimeConfig>` | `allowProviderRuns:true` gets 409 in demo. `paused` or disallowing runs pauses the running job. Always resets `nextCycleAt`. |
-| `resolve_decision` | `decisionId`, `optionId?`, `answer?` (at least one) | Option `revise` needs `answer`; releases gated tasks |
+| `resolve_decision` | `decisionId`, `optionId?`, `answer?` (at least one) | Option `revise` needs `answer`; releases gated tasks. On a worktree-handoff decision, `handoff:worktree:<parentId>` sets the task's worktree (409 if that parent has none), and anything else parks the task in `proposed` ([§4.2](#42-engine-serverenginets)). |
 | `task_action` | `taskId`, `action: start\|pause\|resume\|dismiss\|accept` | See the [lifecycle](#task-status-lifecycle). In live, `start` of a `cli` task needs `allowProviderRuns` and a repo. |
 | `create_task` | `title` (≤ 160), `description` (≤ 8000), `departmentId`, `agentId?`, `priority?`, `dependsOn?` (≤ 100, unique), `requiresDirection?` | The agent must be enabled and in the same department. Dependencies must exist, not be dismissed and match the repo. The task becomes `proposed` or `waiting`, never started. |
 | `set_task_preview` | `taskId`, `html` (≤ 64 KiB) or `null` | `null` removes the preview |
@@ -534,7 +539,7 @@ TypeScript settings: `moduleResolution: "Bundler"`, `allowImportingTsExtensions`
 
 | Suite | Covers | Fixture approach |
 |---|---|---|
-| `tests/engine.test.ts` | Demo rules, decisions/release, mission pauses, demo/live separation, finding dedup, template validation, opt-in and serialized provider jobs, queue races, aborts, direction re-runs, the QA handoff, restart recovery, history retention/clipping/shutdown, `create_task`, `set_task_preview` | `fixture(t, {tasks, run, findings})`: temp dir with a non-git `repo/` and a `state/` store; `workspace.json` pre-written with `activeMode:'live'`; fake `EngineAdapters` that record calls (the default fake run returns a `<tmp>/retained` path that does not exist); `{scheduler:false}`, calling `engine.tick()` manually. Helpers `task()` and `waitFor()` |
+| `tests/engine.test.ts` | Demo rules, decisions/release, mission pauses, demo/live separation, finding dedup, template validation, opt-in and serialized provider jobs, queue races, aborts, direction re-runs, the QA handoff, restart recovery, history retention/clipping/shutdown, `create_task`, `set_task_preview`, scheduler save failures, worktree-handoff choices, shared input limits | `fixture(t, {tasks, run, findings})`: temp dir with a non-git `repo/` and a `state/` store; `workspace.json` pre-written with `activeMode:'live'`; fake `EngineAdapters` that record calls (the default fake run returns a `<tmp>/retained` path that does not exist); `{scheduler:false}`, calling `engine.tick()` manually. Helpers `task()` and `waitFor()` |
 | `tests/http.test.ts` | Origin rejection; 400/413/415/405; the SSE stream; static symlink and `%2e%2e` escapes; the template omits `repoPath` | Real engine with no-op adapters; fake `dist/`; `maxBodyBytes: 2048`; port 0 |
 | `tests/artifacts.test.ts` | Inventory, protected paths, traversal, foreign repo or worktree, symlinks and hard links, size/binary/UTF-8 limits, runner failures (409/503), preview CSP and checkpoint previews | Real git repo plus `git worktree add --detach`; preview routes use a duck-typed fake engine |
 | `tests/adapters.test.ts` | Sanitized provider status, the inspector, dirty/unborn repo refusal, exact CLI argv, command evidence, direction parsing, prompt decisions, timeout/truncation errors, upstream validation, worktree comparison, `runCommand` abort and cap | Real git repos from `repository(commit)`; `providerRunner()` stubs `claude`/`codex` (including `--version`, `login` and `auth`, because `runProviderTask` re-runs the provider check) and forwards `git` to the real `runCommand`; `input()` builds the task input; `cleanup()` removes the worktrees. No model CLI ever runs |
@@ -571,7 +576,7 @@ Test conventions:
 **Add a workspace action (any state mutation).**
 
 1. Add a variant to `WorkspaceAction` in `src/lib/types.ts`.
-2. Add a `case` to `validateAction` in `server/engine.ts`. Use `keys()` to reject unknown fields, and validate with `string`, `choice` and `bool`.
+2. Add a `case` to `validateAction` in `server/engine.ts`. Use `keys()` to reject unknown fields, and validate with `string`, `choice` and `bool`. `string()` requires an explicit maximum: add it to `LIMITS` in `src/lib/limits.ts` and use the same constant for the form control's `maxlength`.
 3. Add a `case` to the `dispatch` switch. Throw `ActionError(msg, status)` for refusals; the rollback is automatic. Add an entry to `titles`, which is typed `Record<WorkspaceAction['type'], string>`, so `tsc` flags a missing one. Persist, checkpoint (`kind` = the type), emit and `pump()` all happen for you.
 4. In `src/main.ts`, call `requestAction({...})` from a `data-action`/`data-form` handler. Disable the control in replay (`disabled()`), and if it is a form control, rely on the post-render replay disabling. A new `data-*` click attribute goes into the click handler's ordered `if` chain before the `data-action` switch. If the action is submitted from a modal, add its type to the modal-closing condition in `requestAction`.
 5. Add tests in `tests/engine.test.ts`, plus `tests/http.test.ts` if the validation is HTTP-visible.
@@ -611,19 +616,16 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 
 **Add a provider.**
 
-1. Extend `ProviderId` and the `providers` set in `server/engine.ts`.
-2. In `server/providers.ts`, update:
-   - the `checkProviders` id list;
-   - the auth-probe branch in `checkProvider`;
-   - the guard and argv in `runProviderTask`;
-   - the final-message envelope in `finalReport`;
+1. Extend `ProviderId` in `src/lib/types.ts`. `tsc` then flags the `Record<ProviderId, …>` tables that need an entry:
+   - `providerLabels` in `src/lib/provider-labels.ts`. Every UI label, the provider select, the settings cards and `PROVIDER_IDS` (and so the server's `providers` validation set and `checkProviders`) derive from it.
+   - `AUTH_STATUS_ARGS` and `RUN_ARGS` in `server/providers.ts`. The `runProviderTask` guard accepts any provider with `RUN_ARGS`.
+2. Then update by hand in `server/providers.ts`, because `tsc` does not flag these:
+   - the auth-output parsing in `checkProvider` (anything that is not `codex` is parsed as Claude's JSON);
+   - the final-message envelope in `finalReport` (an unknown provider yields no final report);
    - `commandEvidence`, if the CLI emits command events.
 
    If you add a result field, also add it to `ProviderResult` in `server/engine.ts`; `tsc` will not flag the omission.
-3. UI. `tsc` flags none of these:
-   - `providerName()` in `src/main.ts` is binary today (anything that is not `claude` shows as "Codex").
-   - The `(['claude','codex'] as ProviderId[])` lists in `agentDialog()` (provider select) and `settingsView()` (provider cards). Without an option, an agent on the new provider is shown as Claude, and saving the dialog switches it back to Claude.
-   - Binary labels in `officeDirectory()` and `teamView()` (provider pill) in `src/main.ts`, `renderMissionMap` (owner label) in `src/mission-map.ts`, and `makeAvatar` (title, badge colour, label) in `src/office-scene.ts`.
+3. Add a `.<id>-symbol` colour class in `src/styles.css` for the provider glyph.
 4. Test with the stub runner pattern in `tests/adapters.test.ts`.
 
 **Add a view.**
@@ -648,7 +650,6 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 - `resume` does not call `release()`, so a resumed task can sit in `waiting` until some other action triggers it.
 - Turning off `allowProviderRuns`, or pausing, does not dequeue `queued` tasks. Turning runs back on starts them immediately.
 - Founder-created tasks match any repo. After `connect_repo` to a new path, only `source:'repo'` tasks are paused.
-- The "Choose a coherent worktree handoff" decision can loop. Answering it re-queues the task, which hits the same block, because no action sets `workspacePath`.
 - `task.artifact` and `messages` grow without bound. Only `activity` is capped (250). Every dispatch deep-clones all data, history included, and every persist rewrites the whole pretty-printed file with fsync.
 - Every server start re-checks providers. That changes `checkedAt`, so it usually records a `workspace_opened` checkpoint for both modes and uses up the 80-entry retention.
 - After `close()`, a provider job's result phase can still persist. `close()` waits at most 5 s for it.
@@ -670,8 +671,7 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 - `dist/` and the default state dir are resolved against the cwd. Start the server from the repo root.
 - `npm run dev` does not reload the API on change. Use `npm run dev:api` for watch mode.
 - Playwright overrides only `STARTUP_STATE_DIR`, not `STARTUP_PORT`. The spec hard-codes `:4174`, and Playwright waits only for `:5173`.
-- The client accepts template files up to 1 MB, but the server body limit is 256 KiB.
-- Other HTML input limits disagree with `validateAction`, and the server answers 400 for values the form allowed: task title `maxlength` 240 (server 160), company name 120 (server 80), agent name 120 (server 80), and the preview textarea's 64 000 characters (server 65 536 UTF-8 bytes, which multibyte text can exceed). The run-interval input caps at 3600 s, stricter than the server's 10–86 400.
+- Form limits come from `LIMITS` in `src/lib/limits.ts`, the same constants `validateAction` uses. Two checks run in JavaScript before sending, because an attribute cannot express them: the preview's UTF-8 byte size (`maxlength` counts UTF-16 units, while the server also caps bytes), and a template import's serialized request size against the 256 KiB body limit.
 
 **Client**
 

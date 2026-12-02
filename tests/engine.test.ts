@@ -8,7 +8,9 @@ import type { Task } from '../src/lib/types.ts';
 import { WorkspaceEngine, validateAction, validateTemplate } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { appendCheckpoint, createCheckpoint, HISTORY_BYTE_LIMIT, HISTORY_RETAINED_LIMIT, WorkspaceStore, freshWorkspace } from '../server/store.ts';
-import type { HistoryEntry } from '../src/lib/types.ts';
+import type { HistoryEntry, WorkspaceState } from '../src/lib/types.ts';
+import { LIMITS } from '../src/lib/limits.ts';
+import { PROVIDER_IDS, providerLabels } from '../src/lib/provider-labels.ts';
 
 const now = '2026-10-11T00:00:00.000Z';
 function task(id: string, extra: Partial<Task> = {}): Task {
@@ -18,7 +20,7 @@ async function waitFor(check: () => boolean): Promise<void> {
   const deadline = Date.now() + 2000;
   while (!check()) { if (Date.now() >= deadline) throw new Error('Timed out waiting for the engine.'); await new Promise<void>((resolve) => setImmediate(resolve)); }
 }
-async function fixture(t: TestContext, options: { tasks?: Task[]; run?: EngineAdapters['runProviderTask']; findings?: Awaited<ReturnType<EngineAdapters['inspectRepository']>>['findings'] } = {}) {
+async function fixture(t: TestContext, options: { tasks?: Task[]; run?: EngineAdapters['runProviderTask']; findings?: Awaited<ReturnType<EngineAdapters['inspectRepository']>>['findings']; now?: () => Date } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'startup-engine-')); const repo = join(directory, 'repo'); await mkdir(repo);
   const store = new WorkspaceStore(join(directory, 'state')); const saved = freshWorkspace();
   saved.activeMode = 'live'; saved.live.company.repoPath = repo; saved.live.company.mission = 'Make one useful developer product.'; saved.live.tasks = options.tasks ?? [];
@@ -29,7 +31,7 @@ async function fixture(t: TestContext, options: { tasks?: Task[]; run?: EngineAd
     inspectRepository: async (path) => { inspections++; return { repoPath: path, summary: 'Observed metadata only; no scripts run.', findings: options.findings ?? [] }; },
     runProviderTask: async (input) => { calls.push(input); return options.run ? options.run(input) : { exitCode: 0, stdout: 'A draft, not a verified test result.', stderr: '', workspacePath: join(directory, 'retained') }; },
   };
-  const engine = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  const engine = await WorkspaceEngine.open(store, adapters, { scheduler: false, ...(options.now ? { now: options.now } : {}) });
   t.after(async () => { await engine.close(); await rm(directory, { recursive: true, force: true }); });
   return { engine, store, repo, adapters, calls, inspectionCount: () => inspections };
 }
@@ -287,4 +289,72 @@ test('shutdown checkpoints show interruption and retain late partial output with
   assert.equal(history.some((entry) => entry.kind === 'provider_completed'), false);
   assert.equal((await store.load()).live.tasks[0].status, 'paused');
   const length = history.length; await engine.close(); assert.equal(engine.getHistory().entries.length, length);
+});
+
+test('a scheduled inspection whose error cannot be saved stays visible in memory instead of rejecting the scheduler', async (t) => {
+  let clock = Date.parse(now);
+  const { engine, store } = await fixture(t, { now: () => new Date(clock) });
+  await engine.dispatch({ type: 'set_config', config: { autoInspect: true } });
+  const scheduled = engine.getState().runtime.nextCycleAt; assert.ok(scheduled);
+  const emitted: WorkspaceState[] = []; engine.subscribe((state) => emitted.push(state));
+  const save = store.save.bind(store); store.save = async () => { throw new Error('No space left on device.'); };
+  t.after(() => { store.save = save; });
+  clock = Date.parse(scheduled) + 1;
+  await engine.tick();
+  const state = engine.getState();
+  assert.match(state.runtime.error ?? '', /^No space left on device\. The error could not be saved: No space left on device\.$/);
+  assert.ok(Date.parse(state.runtime.nextCycleAt!) > clock, 'the next cycle is backed off instead of retrying every second');
+  assert.equal(emitted.at(-1)?.runtime.error, state.runtime.error);
+  store.save = save; await engine.tick();
+  assert.equal(engine.getState().runtime.nextCycleAt, state.runtime.nextCycleAt, 'no inspection runs again before the backed-off cycle');
+});
+
+function divergentWorktrees(run?: EngineAdapters['runProviderTask']) {
+  return { tasks: [task('first', { status: 'done', workspacePath: '/retained/first' }), task('second', { status: 'done', workspacePath: '/retained/second' }), task('combined', { status: 'queued', dependsOn: ['first', 'second'] })], run: run ?? (async (input) => ({ exitCode: 0, stdout: 'Combined draft', stderr: '', ...(input.upstreamWorkspacePath ? { workspacePath: input.upstreamWorkspacePath } : {}), worktreeChanged: false })) };
+}
+const openDecisionFor = (state: WorkspaceState, taskId: string) => state.decisions.find((decision) => decision.status === 'open' && decision.taskIds.includes(taskId));
+
+test('a divergent worktree handoff asks which prerequisite worktree to continue in and then runs there', async (t) => {
+  const { engine, calls } = await fixture(t, divergentWorktrees());
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => engine.getState().tasks[2].status === 'waiting');
+  const decision = openDecisionFor(engine.getState(), 'combined'); assert.ok(decision);
+  assert.equal(decision.title, 'Choose a coherent worktree handoff');
+  assert.deepEqual(decision.options.map((option) => option.id), ['handoff:worktree:first', 'handoff:worktree:second', 'handoff:hold']);
+  assert.equal(calls.length, 0);
+  await engine.dispatch({ type: 'resolve_decision', decisionId: decision.id, optionId: 'handoff:worktree:second' });
+  await waitFor(() => engine.getState().tasks[2].status === 'review');
+  assert.equal(calls.length, 1); assert.equal(calls[0].upstreamWorkspacePath, '/retained/second');
+  assert.equal(engine.getState().tasks[2].workspacePath, '/retained/second');
+  assert.equal(openDecisionFor(engine.getState(), 'combined'), undefined, 'answering does not re-open the same handoff decision');
+  assert.deepEqual(engine.getState().tasks.slice(0, 2).map((item) => item.status), ['done', 'done']);
+});
+
+test('holding a divergent worktree handoff parks the task instead of re-queuing it into the same decision', async (t) => {
+  const { engine, calls } = await fixture(t, divergentWorktrees());
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => engine.getState().tasks[2].status === 'waiting');
+  await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), 'combined')!.id, optionId: 'handoff:hold' });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(engine.getState().tasks[2].status, 'proposed'); assert.equal(openDecisionFor(engine.getState(), 'combined'), undefined); assert.equal(calls.length, 0);
+  // Starting again asks again; a free-text answer without a worktree choice also parks the task.
+  await engine.dispatch({ type: 'task_action', taskId: 'combined', action: 'start' });
+  await waitFor(() => engine.getState().tasks[2].status === 'waiting');
+  await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), 'combined')!.id, answer: 'Merge them by hand first.' });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(engine.getState().tasks[2].status, 'proposed'); assert.equal(calls.length, 0);
+});
+
+test('server validation uses the shared input limits and provider list', () => {
+  const create = (title: string) => validateAction({ type: 'create_task', title, description: 'Scoped.', departmentId: 'marketing' });
+  assert.equal((create('x'.repeat(LIMITS.taskTitleChars)) as { title: string }).title.length, LIMITS.taskTitleChars);
+  assert.throws(() => create('x'.repeat(LIMITS.taskTitleChars + 1)), /Task title/);
+  assert.throws(() => validateAction({ type: 'rename_company', name: 'x'.repeat(LIMITS.companyNameChars + 1) }), /Company name/);
+  assert.throws(() => validateAction({ type: 'set_config', config: { cycleSeconds: LIMITS.cycleSecondsMax + 1 } }), /cycleSeconds/);
+  assert.throws(() => validateAction({ type: 'set_task_preview', taskId: 'one', html: 'é'.repeat(LIMITS.previewHtmlBytes / 2 + 1) }), /HTML preview/);
+  for (const provider of PROVIDER_IDS) {
+    assert.ok(providerLabels[provider].name && providerLabels[provider].short && providerLabels[provider].symbol);
+    validateAction({ type: 'add_agent', name: 'New role', role: 'Scoped work.', departmentId: 'marketing', provider });
+  }
+  assert.throws(() => validateAction({ type: 'add_agent', name: 'New role', role: 'Scoped work.', departmentId: 'marketing', provider: 'other' }), /provider/);
 });

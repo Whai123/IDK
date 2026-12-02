@@ -8,6 +8,7 @@ import { WorkspaceStore } from './store.ts';
 import { inspectRepository } from './inspector.ts';
 import { checkProviders, runProviderTask } from './providers.ts';
 import { ArtifactError, listTaskFiles, readTaskFile } from './artifacts.ts';
+import { LIMITS } from '../src/lib/limits.ts';
 
 const mime: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
 export const PREVIEW_CSP = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
@@ -40,7 +41,7 @@ export function createWorkspaceServer(engine: WorkspaceEngine, options: { distDi
         if (origin && origin !== `http://${host}`) throw new ActionError('Cross-origin actions are refused.', 403);
         if (request.headers['sec-fetch-site'] === 'cross-site') throw new ActionError('Cross-site actions are refused.', 403);
         if (url.pathname !== '/api/actions') return json(response, 404, { error: 'Unknown endpoint.' });
-        return json(response, 200, await engine.dispatch(await body(request, options.maxBodyBytes ?? 256 * 1024)));
+        return json(response, 200, await engine.dispatch(await body(request, options.maxBodyBytes ?? LIMITS.requestBodyBytes)));
       }
       if (!['GET', 'HEAD'].includes(request.method ?? '')) { response.setHeader('Allow', 'GET, HEAD, POST'); return json(response, 405, { error: 'Method not allowed.' }); }
       if (url.pathname === '/api/state') return json(response, 200, engine.getState());
