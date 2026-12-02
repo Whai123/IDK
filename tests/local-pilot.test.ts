@@ -35,6 +35,7 @@ async function fixture(t: TestContext, run?: EngineAdapters['runProviderTask']) 
       calls.push(input);
       return run ? run(input) : { exitCode: 0, stdout: 'Stubbed delivery for launcher tests.', stderr: '', workspacePath: input.upstreamWorkspacePath ?? retained, worktreeChanged: false };
     },
+    removeWorktree: async () => { throw new Error('Launcher tests never remove worktrees.'); },
   };
   const runner: CommandRunner = async (command, args, options) => {
     commandCalls.push({ command, args });

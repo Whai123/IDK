@@ -11,6 +11,7 @@ import { inspectRepository } from '../server/inspector.ts';
 import { checkProviders, runCommand, runProviderTask } from '../server/providers.ts';
 import type { CommandRunner } from '../server/providers.ts';
 import { WorkspaceStore } from '../server/store.ts';
+import { removeTaskWorktree } from '../server/worktrees.ts';
 import type { Task, WorkspaceState } from '../src/lib/types.ts';
 
 export const PILOT_TITLE = 'Refresh provider status';
@@ -50,7 +51,7 @@ async function writable(directory: string): Promise<boolean> {
   try { return (await stat(directory)).isDirectory() && (await access(directory, constants.W_OK), true); } catch { return false; }
 }
 function adaptersFor(runner: CommandRunner): EngineAdapters {
-  return { inspectRepository, checkProviders: () => checkProviders(runner), runProviderTask: (input) => runProviderTask({ ...input, commandRunner: runner, timeoutMs: 600_000 }) };
+  return { inspectRepository, checkProviders: () => checkProviders(runner), runProviderTask: (input) => runProviderTask({ ...input, commandRunner: runner, timeoutMs: 600_000 }), removeWorktree: (input) => removeTaskWorktree(input, runner) };
 }
 
 /** Native version/auth status and local filesystem/Git checks only. No prompts or credential reads. */
@@ -131,6 +132,8 @@ export async function launchLocalPilot(options: PilotOptions): Promise<PilotResu
       if (input.provider !== 'codex' || !isEngineering && !isQA || allowedIds.has(input.task.id) || allowedIds.size >= 2) throw new Error('This local pilot permits exactly one Engineering job and its independent QA handoff.');
       allowedIds.add(input.task.id); return adapters.runProviderTask(input);
     },
+    // The pilot keeps both retained worktrees for review; it never removes one.
+    removeWorktree: async () => { throw new ActionError('This local pilot keeps its retained worktrees for review and never removes them.', 403); },
   };
   const engine = await WorkspaceEngine.open(new WorkspaceStore(stateDirectory), boundedAdapters, { scheduler: false });
   let app: ReturnType<typeof createWorkspaceServer> | undefined, closing: Promise<void> | undefined;

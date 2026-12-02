@@ -8,6 +8,8 @@ import type { CommandRunner } from './providers.ts';
 const MAX_FILES = 200;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_LIST_BYTES = 256 * 1024;
+// The registration listing grows by about 100-200 bytes per retained or stale worktree; 16 MiB covers tens of thousands of them.
+const MAX_WORKTREE_LIST_BYTES = 16 * 1024 * 1024;
 const languages: Record<string, string> = { '.html': 'html', '.htm': 'html', '.css': 'css', '.scss': 'scss', '.js': 'javascript', '.mjs': 'javascript', '.cjs': 'javascript', '.jsx': 'jsx', '.ts': 'typescript', '.tsx': 'tsx', '.json': 'json', '.md': 'markdown', '.mdx': 'markdown', '.txt': 'text', '.yaml': 'yaml', '.yml': 'yaml', '.toml': 'toml', '.xml': 'xml', '.svg': 'xml', '.py': 'python', '.rs': 'rust', '.go': 'go', '.java': 'java', '.c': 'c', '.h': 'c', '.cpp': 'cpp', '.hpp': 'cpp', '.sh': 'shell', '.sql': 'sql', '.vue': 'vue', '.svelte': 'svelte', '.rb': 'ruby', '.php': 'php', '.kt': 'kotlin', '.kts': 'kotlin', '.conf': 'text', '.cfg': 'text', '.ini': 'text' };
 
 export class ArtifactError extends Error {
@@ -39,9 +41,9 @@ function language(path: string): string | null {
   return /(?:^|\/)(readme|license|licence|dockerfile|makefile|\.gitignore|\.gitattributes)$/i.test(path) ? 'text' : null;
 }
 
-async function git(runner: CommandRunner, cwd: string, args: string[], outputLimitBytes = MAX_LIST_BYTES) {
+async function git(runner: CommandRunner, cwd: string, args: string[], outputLimitBytes = MAX_LIST_BYTES, timeoutMs = 6000) {
   let result;
-  try { result = await runner('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, timeoutMs: 6000, outputLimitBytes }); }
+  try { result = await runner('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, timeoutMs, outputLimitBytes }); }
   catch { throw new ArtifactError('Native Git inspection is unavailable on this server.', 503); }
   if (result.exitCode !== 0 || result.timedOut || result.interrupted) throw new ArtifactError('Could not inspect the retained Git worktree. Check that it still exists and belongs to the connected repository.', 409);
   return result;
@@ -52,8 +54,13 @@ async function taskWorkspace(state: WorkspaceState, taskId: string, runner: Comm
   if (!task) throw new ArtifactError('Unknown task in the active workspace.', 404);
   if (!task.workspacePath) throw new ArtifactError('This task has no retained native worktree. Its reports and attached previews remain available in the Workbench.', 409);
   if (!state.company.repoPath) throw new ArtifactError('Connect the repository before inspecting task files.', 409);
+  return (await retainedWorktree(state.company.repoPath, task.workspacePath, runner)).workspace;
+}
+
+/** Canonical paths of the connected checkout and of a separate, registered worktree of it. File inspection and worktree removal both require this. */
+export async function retainedWorktree(repoPath: string, workspacePath: string, runner: CommandRunner): Promise<{ repo: string; workspace: string }> {
   let repo: string, workspace: string;
-  try { repo = await realpath(state.company.repoPath); workspace = await realpath(task.workspacePath); }
+  try { repo = await realpath(repoPath); workspace = await realpath(workspacePath); }
   catch { throw new ArtifactError('The connected repository or retained task worktree is no longer available.', 409); }
   if (repo === workspace || !(await stat(workspace)).isDirectory()) throw new ArtifactError('Task files require a separate retained Git worktree.', 403);
   const repoRoot = await git(runner, repo, ['rev-parse', '--show-toplevel'], 8192);
@@ -64,17 +71,20 @@ async function taskWorkspace(state: WorkspaceState, taskId: string, runner: Comm
   try {
     if (await realpath(repoRoot.stdout.trim()) !== repo || await realpath(workspaceRoot.stdout.trim()) !== workspace || await realpath(repoCommon.stdout.trim()) !== await realpath(workspaceCommon.stdout.trim())) throw new ArtifactError('The task worktree does not belong to the connected repository.', 403);
   } catch (error) { if (error instanceof ArtifactError) throw error; throw new ArtifactError('Could not confirm the retained worktree identity.', 409); }
-  const registered = await git(runner, repo, ['worktree', 'list', '--porcelain', '-z']);
+  // Every retained or stale worktree adds a listing entry, so this listing has its own, much larger bound; a truncated listing still authorizes nothing.
+  const registered = await git(runner, repo, ['worktree', 'list', '--porcelain', '-z'], MAX_WORKTREE_LIST_BYTES, 30_000);
   let registeredWorkspace = false;
   if (!registered.truncated) {
-    for (const item of registered.stdout.split('\0')) {
-      if (!item.startsWith('worktree ')) continue;
-      try { if (await realpath(item.slice('worktree '.length)) === workspace) { registeredWorkspace = true; break; } }
+    const listed = registered.stdout.split('\0').filter(item => item.startsWith('worktree ')).map(item => item.slice('worktree '.length));
+    // An exact match with the canonical path needs no realpath call per registered worktree.
+    registeredWorkspace = listed.includes(workspace);
+    for (const path of registeredWorkspace ? [] : listed) {
+      try { if (await realpath(path) === workspace) { registeredWorkspace = true; break; } }
       catch { /* Stale registered worktrees do not authorize a different directory. */ }
     }
   }
   if (!registeredWorkspace) throw new ArtifactError('The task workspace is not a registered retained worktree of this repository.', 403);
-  return workspace;
+  return { repo, workspace };
 }
 
 async function canonicalFile(workspace: string, path: string): Promise<string> {

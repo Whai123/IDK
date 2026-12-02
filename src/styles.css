@@ -947,6 +947,14 @@ select[multiple] option { padding: 6px; border-radius: 3px; font-size: 11px; }
 .file-source-content { font-size: 9px; color: #92b0d7; line-height: 1.9; margin-bottom: 0; }
 .recorded-diffs { margin-top: 23px; }
 .recorded-diffs > h3 { color: #96b3db; font-size: 11px; font-weight: 500; margin-bottom: 15px; }
+.worktree-removal { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; padding: 10px 12px; border: 1px solid #2f415c; border-radius: 7px; color: #8fa7ca; font-size: 10px; line-height: 1.7; }
+.worktree-removal > span, .worktree-removal code { min-width: 0; overflow-wrap: anywhere; }
+.worktree-removal.is-confirming { display: block; border-color: #a267675a; background: #63342b22; color: #d2a29e; }
+.worktree-removal.is-confirming p { display: flex; gap: 8px; align-items: flex-start; margin-bottom: 8px; }
+.worktree-removal.is-confirming p .icon { flex: 0 0 auto; width: 15px; height: 15px; margin-top: 2px; }
+.worktree-removal.is-confirming code { display: block; margin-bottom: 4px; }
+.button-danger { background: #7a3230; color: #ffe3df; border-color: #c7646063; }
+.button-danger:hover:not(:disabled) { background: #8d3a37; }
 .preview-source-label { display: flex; align-items: center; gap: 7px; padding: 10px 12px; color: #8ba6cd; font-size: 8px; line-height: 1.7; border: 1px solid #3d55754f; border-bottom: none; background: #1e334f52; border-radius: 7px 7px 0 0; }
 .preview-source-label .icon { width: 12px; height: 12px; }
 .app-preview-frame { display: block; width: 100%; height: 350px; border: 1px solid #4d6487; background: #fff; border-radius: 0 0 7px 7px; }

@@ -565,3 +565,56 @@ test('keyboard focus stays in the workbench when an update keeps the preview', a
   expect(await originalFrame!.evaluate(element => element === document.querySelector('[data-testid="task-app-preview"]'))).toBe(true);
   expect(await focusInDialog()).toBe(true);
 });
+
+test('a live task worktree is removed from the workbench only after an explicit unmerged-changes warning and never during replay', async ({ page, request }) => {
+  // Only a native provider run records a worktree, so the browser is served a live state with one through intercepted API routes.
+  const live = structuredClone(await state(request));
+  live.mode = 'live'; live.company.repoPath = '/fixture/repo';
+  for (const item of live.tasks) { if (item.status === 'running') item.status = 'paused'; delete item.workspacePath; delete item.handoffWorkspacePath; }
+  const task = live.tasks.find(item => item.status === 'review')!;
+  task.workspacePath = '/tmp/startup-team-task-<b>fixture</b>/workspace';
+  const removed = structuredClone(live); delete removed.tasks.find(item => item.id === task.id)!.workspacePath;
+  const checkpoint: HistoryCheckpoint = { id: 'fixture-worktree-checkpoint', recordedAt: '2026-01-01T00:00:00.000Z', kind: 'provider_completed', title: 'Fixture worktree checkpoint', detail: 'Intercepted fixture.', source: 'live', taskIds: [task.id], decisionIds: [], missionRevision: live.company.missionRevision, limitations: [], snapshot: live };
+  const posted: unknown[] = []; let refuse = true;
+  await page.route('**/api/state', route => route.fulfill({ json: live }));
+  await page.route('**/api/events', route => route.fulfill({ headers: { 'Content-Type': 'text/event-stream' }, body: `retry: 600000\n\nevent: state\ndata: ${JSON.stringify(live)}\n\n` }));
+  await page.route('**/api/tasks/*/files', route => route.fulfill({ json: { taskId: task.id, files: [], truncated: false } }));
+  await page.route('**/api/history', route => route.fulfill({ json: { entries: [{ ...checkpoint, snapshot: undefined }], retainedLimit: 80, droppedCount: 0 } }));
+  await page.route(`**/api/history/${checkpoint.id}`, route => route.fulfill({ json: checkpoint }));
+  await page.route('**/api/actions', async route => {
+    posted.push(route.request().postDataJSON());
+    if (refuse) { refuse = false; await route.fulfill({ status: 409, json: { error: 'Fixture refusal: another task still uses this worktree.' } }); return; }
+    await route.fulfill({ json: { state: removed, notice: 'Retained worktree removed. Recorded reports and evidence remain in the workbench.' } });
+  });
+  const openFiles = async () => {
+    await mission(page);
+    await page.locator(`.mission-nodes [data-mission-task="${task.id}"]`).click();
+    await page.getByTestId('mission-task-inspector').getByRole('button', { name: 'Open workbench', exact: true }).click();
+    await page.getByRole('dialog').getByRole('tab', { name: 'Code & diff', exact: true }).click();
+  };
+  await page.goto('/');
+  await openFiles();
+  const dialog = page.getByRole('dialog'), warning = dialog.getByText(/Unmerged changes in this worktree will be lost/);
+  await expect(dialog.locator('.worktree-removal code')).toHaveText(task.workspacePath);
+  await dialog.getByRole('button', { name: 'Remove worktree', exact: true }).click();
+  await expect(warning).toBeVisible();
+  await dialog.getByRole('button', { name: 'Keep worktree', exact: true }).click();
+  await expect(warning).toHaveCount(0);
+  expect(posted).toEqual([]);
+  await dialog.getByRole('button', { name: 'Remove worktree', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Remove worktree and lose unmerged changes', exact: true }).click();
+  await expect(page.getByText('Fixture refusal: another task still uses this worktree.', { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Remove worktree', exact: true }).click();
+  await dialog.getByRole('button', { name: 'Remove worktree and lose unmerged changes', exact: true }).click();
+  await expect(page.getByText('Retained worktree removed. Recorded reports and evidence remain in the workbench.', { exact: true })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Remove worktree', exact: true })).toHaveCount(0);
+  expect(posted).toEqual([{ type: 'remove_worktree', taskId: task.id }, { type: 'remove_worktree', taskId: task.id }]);
+  await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await page.getByRole('navigation', { name: 'Management', exact: true }).getByRole('button', { name: 'Timeline', exact: true }).click();
+  await page.locator(`[data-testid="history-entry"][data-history-id="${checkpoint.id}"]`).click();
+  await expect(page.getByText('Read-only replay', { exact: true })).toBeVisible();
+  await openFiles();
+  await expect(dialog.getByText(/Current worktree files are unavailable during replay/)).toBeVisible();
+  await expect(dialog.getByRole('button', { name: /Remove worktree/ })).toHaveCount(0);
+  expect(posted).toHaveLength(2);
+});

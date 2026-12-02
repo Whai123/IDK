@@ -199,6 +199,7 @@ export type WorkspaceAction =
   | { type: 'task_action'; taskId: string; action: 'start' | 'pause' | 'resume' | 'dismiss' | 'accept' }
   | { type: 'create_task'; title: string; description: string; departmentId: DepartmentId; agentId?: string; priority?: Priority; dependsOn?: string[]; requiresDirection?: boolean }
   | { type: 'set_task_preview'; taskId: string; html: string | null }
+  | { type: 'remove_worktree'; taskId: string }
   | { type: 'send_message'; text: string }
   | { type: 'update_agent'; agentId: string; provider?: ProviderId; role?: string; name?: string; enabled?: boolean }
   | { type: 'add_agent'; name: string; role: string; departmentId: DepartmentId; provider: ProviderId }

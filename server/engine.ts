@@ -6,6 +6,7 @@ import { appendCheckpoint, createCheckpoint, HISTORY_RETAINED_LIMIT, WorkspaceSt
 import type { PersistedWorkspace } from './store.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
+import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
@@ -14,6 +15,8 @@ export interface EngineAdapters {
   inspectRepository(path: string): Promise<Inspection>;
   checkProviders(): Promise<ProviderStatus[]>;
   runProviderTask(input: { provider: Agent['provider']; repoPath: string; upstreamWorkspacePath?: string; decisions?: Pick<Decision, 'id' | 'title' | 'answer' | 'departmentId' | 'taskIds' | 'answeredAt'>[]; task: Pick<Task, 'id' | 'title' | 'description'>; agent: Pick<Agent, 'name' | 'role' | 'departmentId'>; mission: string; messages: Message[]; signal: AbortSignal }): Promise<ProviderResult>;
+  /** Removes one validated, registered task worktree (and nothing else); called only for the founder's remove_worktree action. */
+  removeWorktree(input: { repoPath: string; workspacePath: string }): Promise<{ workspacePath: string; removedDirectory: string | null; pruned: boolean }>;
 }
 export class ActionError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 
@@ -80,6 +83,7 @@ export function validateAction(input: unknown): WorkspaceAction {
       if (html !== null && Buffer.byteLength(html, 'utf8') > LIMITS.previewHtmlBytes) throw new ActionError(`HTML preview must be at most ${LIMITS.previewHtmlBytes / 1024} KiB.`);
       return { type: a.type, taskId: string(a.taskId, 'Task ID', LIMITS.idChars), html };
     }
+    case 'remove_worktree': keys(a, ['type', 'taskId']); return { type: a.type, taskId: string(a.taskId, 'Task ID', LIMITS.idChars) };
     case 'send_message': keys(a, ['type', 'text']); return { type: a.type, text: string(a.text, 'Message', LIMITS.messageChars) };
     case 'add_agent': keys(a, ['type', 'name', 'role', 'departmentId', 'provider']); return { type: a.type, name: string(a.name, 'Agent name', LIMITS.agentNameChars), role: string(a.role, 'Role', LIMITS.agentRoleChars), departmentId: choice(a.departmentId, departmentIds, 'department'), provider: choice(a.provider, providers, 'provider') as Agent['provider'] };
     case 'update_agent': {
@@ -330,6 +334,22 @@ export class WorkspaceEngine {
             this.activity(state, action.html === null ? 'HTML preview removed' : 'HTML preview recorded', `${task.title}. This is provided HTML, not a verified build or provider output; no scripts were executed by the server.`, task.departmentId);
             notice = 'Preview record saved. No build or script was run.'; break;
           }
+          case 'remove_worktree': {
+            // Explicit founder request only: a task's worktree is the only copy of its delivered work, and accepting never merges it.
+            const task = state.tasks.find((item) => item.id === action.taskId); if (!task) throw new ActionError('Unknown task.', 404);
+            // Tasks can record one worktree under different spellings (a provider stores its canonical path), so references are compared canonically.
+            const path = task.workspacePath, canonical = (value: string) => realpath(value).catch(() => value), aliases = new Set(path ? [path] : []);
+            if (path) { const target = await canonical(path); for (const item of state.tasks) for (const value of [item.workspacePath, item.handoffWorkspacePath]) if (value && await canonical(value) === target) aliases.add(value); }
+            const blocker = worktreeRemovalBlocker(state, task, (value) => aliases.has(value)); if (blocker) throw new ActionError(blocker, 409);
+            if (this.job) throw new ActionError('A provider job is running. Wait for it to finish, or pause it, before removing a worktree.', 409);
+            if (!state.company.repoPath) throw new ActionError('Connect the repository before removing a task worktree.', 409);
+            const removal = await this.adapters.removeWorktree({ repoPath: state.company.repoPath, workspacePath: path! });
+            delete task.workspacePath; if (task.handoffWorkspacePath && aliases.has(task.handoffWorkspacePath)) delete task.handoffWorkspacePath;
+            task.evidence.push({ id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this task's retained worktree with git worktree remove --force: ${removal.workspacePath}\n${removal.removedDirectory ? `Its empty temporary directory was removed: ${removal.removedDirectory}` : 'No enclosing directory was removed.'}\n${removal.pruned ? 'git worktree prune then cleared stale worktree registrations.' : 'git worktree prune did not complete; stale registrations may remain.'}\nChanges that existed only in this worktree, including untracked files, are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
+            task.updatedAt = this.time();
+            this.activity(state, 'Retained worktree removed', `${task.title}. The founder removed its retained worktree; unmerged changes in it are gone. Recorded reports and evidence remain.`, task.departmentId);
+            notice = 'Retained worktree removed. Recorded reports and evidence remain in the workbench.'; break;
+          }
           case 'task_action': {
             const task = state.tasks.find((item) => item.id === action.taskId); if (!task) throw new ActionError('Unknown task.', 404);
             switch (action.action) {
@@ -372,7 +392,7 @@ export class WorkspaceEngine {
             break;
         }
         this.refresh(state); if (state !== this.data.live) this.refresh(this.data.live);
-        const titles: Record<WorkspaceAction['type'], string> = { set_mission: 'Mission revised', rename_company: 'Company renamed', connect_repo: 'Repository connected and inspected', set_mode: 'Workspace mode selected', reset_demo: 'Sample replay reset', set_config: 'Runtime configuration changed', resolve_decision: 'Founder direction recorded', task_action: 'Task state changed', create_task: 'Work proposed', set_task_preview: 'HTML preview updated', send_message: 'Founder message recorded', update_agent: 'Team role updated', add_agent: 'Team role added', inspect_repo: 'Repository inspected', run_demo_cycle: 'Sample replay advanced', import_template: 'Team template imported' };
+        const titles: Record<WorkspaceAction['type'], string> = { set_mission: 'Mission revised', rename_company: 'Company renamed', connect_repo: 'Repository connected and inspected', set_mode: 'Workspace mode selected', reset_demo: 'Sample replay reset', set_config: 'Runtime configuration changed', resolve_decision: 'Founder direction recorded', task_action: 'Task state changed', create_task: 'Work proposed', set_task_preview: 'HTML preview updated', remove_worktree: 'Retained worktree removed', send_message: 'Founder message recorded', update_agent: 'Team role updated', add_agent: 'Team role added', inspect_repo: 'Repository inspected', run_demo_cycle: 'Sample replay advanced', import_template: 'Team template imported' };
         const latest = state.activity[0]; const fresh = latest && latest.id !== before[state.mode].activity[0]?.id;
         await this.persist(action.type, titles[action.type], fresh ? latest.detail : notice ?? `Saved ${action.type.replaceAll('_', ' ')}; no past activity was reconstructed.`, action.type === 'reset_demo' ? ['demo'] : []); this.emit(); this.pump();
         return { state: this.getState(), ...(notice ? { notice } : {}) };

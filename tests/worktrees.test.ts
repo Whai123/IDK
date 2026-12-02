@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { access, copyFile, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { ArtifactError } from '../server/artifacts.ts';
+import { runCommand } from '../server/providers.ts';
+import type { CommandRunner } from '../server/providers.ts';
+import { createState } from '../server/seed.ts';
+import { removeTaskWorktree } from '../server/worktrees.ts';
+import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
+import type { Task } from '../src/lib/types.ts';
+
+const exists = (path: string) => access(path).then(() => true, () => false);
+function status(expected: number) { return (error: unknown) => error instanceof ArtifactError && error.status === expected; }
+
+// A real repository with worktrees created the way runProviderTask creates them: mkdtemp(tmpdir()/startup-team-task-)/workspace.
+async function fixture() {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-worktrees-test-')), repo = join(directory, 'repo');
+  await mkdir(repo);
+  const git = async (args: string[], cwd = repo) => {
+    const result = await runCommand('git', args, { cwd, timeoutMs: 5000 });
+    assert.equal(result.exitCode, 0, result.stderr);
+    return result;
+  };
+  await git(['init', '-q']);
+  await writeFile(join(repo, 'README.md'), '# Original readme\n'); await writeFile(join(repo, '.gitignore'), 'ignored.log\n');
+  await git(['add', '.']);
+  await git(['-c', 'user.name=Worktree Fixture', '-c', 'user.email=worktree@example.test', 'commit', '-qm', 'Fixture']);
+  const created: string[] = [];
+  const taskWorktree = async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'startup-team-task-')), workspace = join(parent, 'workspace');
+    created.push(parent); await git(['worktree', 'add', '--detach', workspace, 'HEAD']);
+    return workspace;
+  };
+  const listed = async () => (await git(['worktree', 'list', '--porcelain', '-z'])).stdout.split('\0').filter(item => item.startsWith('worktree ')).map(item => item.slice('worktree '.length));
+  const calls: { args: string[]; cwd?: string }[] = [];
+  const recording: CommandRunner = (command, args, options) => { if (command === 'git') calls.push({ args, cwd: options?.cwd }); return runCommand(command, args, options); };
+  return { directory, repo, git, taskWorktree, listed, calls, recording, async close() { for (const parent of created) await rm(parent, { recursive: true, force: true }); await runCommand('git', ['worktree', 'prune'], { cwd: repo }); await rm(directory, { recursive: true, force: true }); } };
+}
+
+test('removing a task worktree deletes it, its empty startup-team-task directory and its registration, and nothing else', async () => {
+  const app = await fixture();
+  try {
+    const workspace = await app.taskWorktree(), sibling = await app.taskWorktree(), stale = await app.taskWorktree();
+    await writeFile(join(workspace, 'README.md'), '# Unmerged change\n'); await writeFile(join(workspace, 'new.md'), 'Untracked work.\n'); await writeFile(join(workspace, 'ignored.log'), 'Ignored output.\n');
+    await writeFile(join(sibling, 'kept.md'), 'Another task’s retained work.\n');
+    await rm(dirname(stale), { recursive: true, force: true }); // Removed outside the workspace: only its registration remains.
+    const canonical = await realpath(workspace), parent = dirname(canonical);
+    const result = await removeTaskWorktree({ repoPath: app.repo, workspacePath: workspace }, app.recording);
+    assert.deepEqual(result, { workspacePath: canonical, removedDirectory: parent, pruned: true });
+    assert.equal(await exists(parent), false, 'the emptied mkdtemp directory is removed');
+    assert.equal(await exists(join(sibling, 'kept.md')), true, 'another task worktree is untouched');
+    assert.equal(await exists(join(app.repo, 'README.md')), true, 'the connected checkout is untouched');
+    assert.deepEqual(await app.listed(), [await realpath(app.repo), await realpath(sibling)], 'the removed and the stale registrations are gone; the sibling stays registered');
+    const removal = app.calls.findIndex(call => call.args.includes('remove')), prune = app.calls.findIndex(call => call.args.includes('prune'));
+    assert.ok(removal >= 0 && prune > removal, 'git worktree remove runs before git worktree prune');
+    assert.deepEqual(app.calls[removal].args.slice(-3), ['remove', '--force', canonical]); assert.equal(app.calls[removal].cwd, await realpath(app.repo));
+    assert.deepEqual(app.calls[prune].args.slice(-2), ['worktree', 'prune']); assert.equal(app.calls[prune].cwd, await realpath(app.repo));
+  } finally { await app.close(); }
+});
+
+test('removal keeps a parent directory that is not an empty startup-team-task directory', async () => {
+  const app = await fixture();
+  try {
+    const outside = join(app.directory, 'task'); await app.git(['worktree', 'add', '--detach', outside, 'HEAD']);
+    const outsideResult = await removeTaskWorktree({ repoPath: app.repo, workspacePath: outside });
+    assert.equal(outsideResult.removedDirectory, null); assert.equal(await exists(outside), false);
+    assert.deepEqual((await readdir(app.directory)).sort(), ['repo'], 'a parent outside the startup-team-task naming is never removed');
+    const crowded = await app.taskWorktree(); await writeFile(join(dirname(crowded), 'notes.txt'), 'Not part of the worktree.\n');
+    const crowdedResult = await removeTaskWorktree({ repoPath: app.repo, workspacePath: crowded });
+    assert.equal(crowdedResult.removedDirectory, null); assert.equal(await exists(crowded), false);
+    assert.deepEqual(await readdir(dirname(crowded)), ['notes.txt'], 'a non-empty startup-team-task directory and its other contents are kept');
+  } finally { await app.close(); }
+});
+
+test('removal validates the worktree like file inspection and never removes the checkout, foreign or forged directories', async () => {
+  const app = await fixture();
+  try {
+    const workspace = await app.taskWorktree();
+    const refuse = async (workspacePath: string, expected: number, runner: CommandRunner = app.recording) => { await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath }, runner), status(expected)); };
+    await refuse(app.repo, 403);
+    const foreign = join(app.directory, 'foreign'); await mkdir(foreign); await app.git(['init', '-q'], foreign);
+    await refuse(foreign, 403);
+    const forged = join(app.directory, 'forged'); await mkdir(forged); await copyFile(join(workspace, '.git'), join(forged, '.git')); await writeFile(join(forged, 'keep.md'), 'Not a registered worktree.\n');
+    await refuse(forged, 403);
+    await refuse(join(app.directory, 'missing'), 409);
+    assert.equal(app.calls.some(call => call.args.includes('remove') || call.args.includes('prune')), false, 'nothing is removed or pruned after a failed validation');
+    assert.equal(await exists(join(app.repo, 'README.md')), true); assert.equal(await exists(join(forged, 'keep.md')), true); assert.equal(await exists(join(workspace, 'README.md')), true);
+    const failingRemove: CommandRunner = (command, args, options) => args.includes('remove') ? Promise.resolve({ exitCode: 128, stdout: '', stderr: 'fatal: fixture failure' }) : runCommand(command, args, options);
+    await refuse(workspace, 409, failingRemove);
+    await refuse(workspace, 503, async () => { throw new Error('Fixture spawn failure'); });
+    assert.equal(await exists(join(workspace, 'README.md')), true, 'a failed removal reports an error and keeps the worktree');
+  } finally { await app.close(); }
+});
+
+test('the UI shows worktree removal only for live tasks the server would accept', () => {
+  const state = createState('live');
+  const item = (id: string, extra: Partial<Task> = {}): Task => ({ id, title: `Task <${id}>`, description: 'Fixture.', departmentId: 'engineering', agentId: null, status: 'review', priority: 'medium', source: 'founder', runType: 'cli', missionRevision: 1, dependsOn: [], requiresDirection: false, evidence: [], artifact: '', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', ...extra });
+  const owner = item('owner', { status: 'done', workspacePath: '/retained/shared' }), qa = item('qa', { workspacePath: '/retained/shared', dependsOn: ['owner'] }), next = item('next', { status: 'proposed', handoffWorkspacePath: '/retained/shared' });
+  state.tasks = [owner, qa, next, item('plain'), item('alone', { status: 'failed', workspacePath: '/retained/alone' })];
+  assert.equal(worktreeRemovalBlocker(state, state.tasks[4]), null);
+  assert.match(worktreeRemovalBlocker(state, state.tasks[3]) ?? '', /no retained worktree/);
+  assert.match(worktreeRemovalBlocker(state, owner) ?? '', /Task <qa>.*Task <next>/);
+  qa.status = 'dismissed'; next.status = 'dismissed';
+  assert.equal(worktreeRemovalBlocker(state, owner), null, 'dismissed tasks do not block removal');
+  for (const blocked of ['queued', 'running'] as const) { owner.status = blocked; assert.match(worktreeRemovalBlocker(state, owner) ?? '', /queued|running/); }
+  owner.status = 'paused'; assert.equal(worktreeRemovalBlocker(state, owner), null);
+  state.tasks[3].status = 'running'; assert.match(worktreeRemovalBlocker(state, owner) ?? '', /provider job/);
+  state.tasks[3].status = 'review'; state.mode = 'demo'; assert.match(worktreeRemovalBlocker(state, owner) ?? '', /[Ss]ample/);
+});

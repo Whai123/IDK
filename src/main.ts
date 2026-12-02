@@ -4,6 +4,7 @@ import type { OfficeSelection } from './office-scene';
 import { decisionImpact, describeHandoff, inferTaskStage, renderMissionMap } from './mission-map';
 import { LIMITS } from './lib/limits';
 import { PROVIDER_IDS, providerLabels } from './lib/provider-labels';
+import { worktreeRemovalBlocker } from './lib/worktrees';
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 type View = 'overview' | 'mission' | 'timeline' | 'office' | 'department' | 'team' | 'settings';
@@ -23,6 +24,8 @@ const fileInventories = new Map<string, { response?: TaskFilesResponse; loading:
 const fileContents = new Map<string, { response?: TaskFileResponse; loading: boolean; error?: string }>();
 let selectedFilePath: string | null = null;
 let filePreview: { taskKey: string; path: string; html: string } | null = null;
+// The taskKey whose "Remove worktree" confirmation is open; a task update (new key) closes it.
+let worktreeRemovalConfirm: string | null = null;
 let view: View = 'overview';
 let department: DepartmentId = 'marketing';
 let modal: Modal | null = null;
@@ -497,7 +500,15 @@ function fileWorkbench(task: Task): string {
   const key = taskKey(task);
   const inventory = fileInventories.get(key);
   const current = selectedFilePath ? fileContents.get(key + ':' + selectedFilePath) : undefined;
-  return `<div class="workbench-section-heading"><h3>Current changed files</h3><button class="button button-small button-secondary" data-refresh-files="${esc(task.id)}">${icon('refresh')}Refresh files</button></div><p class="workbench-source-note">This inspector reads the retained task worktree as it exists now. Repository scripts are not started.</p>${!inventory ? '<div class="empty-evidence">Open or refresh the file inventory to inspect current changed files.</div>' : inventory.loading ? '<div class="timeline-loading"><span class="loading-indicator"></span>Inspecting changed files…</div>' : inventory.error ? `<div class="empty-evidence"><strong>Files are unavailable</strong><p>${esc(inventory.error)}</p></div>` : inventory.response?.files.length ? `<div class="workbench-files"><nav class="workbench-file-list" aria-label="Changed files">${inventory.response.files.map(file => `<button data-task-file="${esc(file.path)}" data-task-id="${esc(task.id)}" class="${selectedFilePath === file.path ? 'is-selected' : ''}" ${file.status === 'deleted' || !file.previewable ? 'disabled' : ''}><span class="file-change file-change-${file.status}">${file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'}</span><span>${esc(file.path)}</span>${!file.previewable ? '<span class="file-unavailable">Not viewable</span>' : ''}</button>`).join('')}</nav><div class="workbench-file-content">${!selectedFilePath ? '<div class="empty-evidence">Select a changed text file to inspect its current contents.</div>' : current?.loading ? '<div class="timeline-loading"><span class="loading-indicator"></span>Reading file…</div>' : current?.error ? `<div class="inline-error">${esc(current.error)}</div>` : current?.response ? `<div class="file-source-heading"><strong>${esc(current.response.path)}</strong><span>${esc(current.response.language)}</span></div>${current.response.truncated ? '<div class="workbench-source-note">This file content was shortened by the server. The full file is not shown.</div>' : ''}${/\.html?$/i.test(current.response.path) && !current.response.truncated ? `<button class="button button-small button-secondary" data-preview-file="${esc(task.id)}">${icon('play')}Preview HTML file</button>` : ''}<pre class="file-source-content">${esc(current.response.content)}</pre>` : '<div class="empty-evidence">The file has not been loaded.</div>'}</div></div>` : '<div class="empty-evidence">No viewable changed files are present in a retained worktree.</div>'}${inventory?.response?.truncated ? '<div class="workbench-source-note">The changed-file inventory was shortened. Additional files may be omitted.</div>' : ''}${diffs.length ? `<section class="recorded-diffs"><h3>Recorded diff evidence</h3>${diffs.map(e => `<article class="evidence-block"><div class="evidence-block-header">${icon('branch')}<strong>${esc(e.label)}</strong>${sampleBadge(e.source === 'sample')}</div><pre>${esc(e.detail)}</pre></article>`).join('')}</section>` : ''}`;
+  return `<div class="workbench-section-heading"><h3>Current changed files</h3><button class="button button-small button-secondary" data-refresh-files="${esc(task.id)}">${icon('refresh')}Refresh files</button></div><p class="workbench-source-note">This inspector reads the retained task worktree as it exists now. Repository scripts are not started.</p>${worktreeRemoval(task)}${!inventory ? '<div class="empty-evidence">Open or refresh the file inventory to inspect current changed files.</div>' : inventory.loading ? '<div class="timeline-loading"><span class="loading-indicator"></span>Inspecting changed files…</div>' : inventory.error ? `<div class="empty-evidence"><strong>Files are unavailable</strong><p>${esc(inventory.error)}</p></div>` : inventory.response?.files.length ? `<div class="workbench-files"><nav class="workbench-file-list" aria-label="Changed files">${inventory.response.files.map(file => `<button data-task-file="${esc(file.path)}" data-task-id="${esc(task.id)}" class="${selectedFilePath === file.path ? 'is-selected' : ''}" ${file.status === 'deleted' || !file.previewable ? 'disabled' : ''}><span class="file-change file-change-${file.status}">${file.status === 'added' ? 'A' : file.status === 'deleted' ? 'D' : 'M'}</span><span>${esc(file.path)}</span>${!file.previewable ? '<span class="file-unavailable">Not viewable</span>' : ''}</button>`).join('')}</nav><div class="workbench-file-content">${!selectedFilePath ? '<div class="empty-evidence">Select a changed text file to inspect its current contents.</div>' : current?.loading ? '<div class="timeline-loading"><span class="loading-indicator"></span>Reading file…</div>' : current?.error ? `<div class="inline-error">${esc(current.error)}</div>` : current?.response ? `<div class="file-source-heading"><strong>${esc(current.response.path)}</strong><span>${esc(current.response.language)}</span></div>${current.response.truncated ? '<div class="workbench-source-note">This file content was shortened by the server. The full file is not shown.</div>' : ''}${/\.html?$/i.test(current.response.path) && !current.response.truncated ? `<button class="button button-small button-secondary" data-preview-file="${esc(task.id)}">${icon('play')}Preview HTML file</button>` : ''}<pre class="file-source-content">${esc(current.response.content)}</pre>` : '<div class="empty-evidence">The file has not been loaded.</div>'}</div></div>` : '<div class="empty-evidence">No viewable changed files are present in a retained worktree.</div>'}${inventory?.response?.truncated ? '<div class="workbench-source-note">The changed-file inventory was shortened. Additional files may be omitted.</div>' : ''}${diffs.length ? `<section class="recorded-diffs"><h3>Recorded diff evidence</h3>${diffs.map(e => `<article class="evidence-block"><div class="evidence-block-header">${icon('branch')}<strong>${esc(e.label)}</strong>${sampleBadge(e.source === 'sample')}</div><pre>${esc(e.detail)}</pre></article>`).join('')}</section>` : ''}`;
+}
+
+// Offered only when the server would accept remove_worktree; the server re-checks every condition.
+function worktreeRemoval(task: Task): string {
+  if (!task.workspacePath || worktreeRemovalBlocker(state!, task)) return '';
+  const id = esc(task.id), path = esc(task.workspacePath);
+  if (worktreeRemovalConfirm !== taskKey(task)) return `<div class="worktree-removal"><span>Retained worktree <code>${path}</code></span><button id="remove-worktree-${id}" class="button button-small button-quiet" data-remove-worktree="${id}"${disabled()}>Remove worktree</button></div>`;
+  return `<div class="worktree-removal is-confirming" role="group" aria-labelledby="remove-worktree-warning-${id}"><p id="remove-worktree-warning-${id}">${icon('alert')}<span><strong>Remove this retained worktree?</strong> Unmerged changes in this worktree will be lost, including untracked and ignored files. Accepting a delivery does not merge it into your checkout. Recorded reports and evidence stay in the workbench.</span></p><code>${path}</code><div class="form-actions"><button id="remove-worktree-confirm-${id}" class="button button-small button-danger" data-remove-worktree-confirm="${id}"${disabled()}>Remove worktree and lose unmerged changes</button><button id="remove-worktree-cancel-${id}" class="button button-small button-secondary" data-remove-worktree-cancel="${id}">Keep worktree</button></div></div>`;
 }
 
 function previewWorkbench(task: Task): string {
@@ -614,7 +625,7 @@ function render(): void {
   const kept = swapAroundPreview(markup);
   if (!kept) app.innerHTML = markup;
   if (replaying()) {
-    app.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>('form input, form textarea, form select, form button, [data-edit-agent], [data-action=edit-mission], [data-action=add-agent], [data-action=import-template], [data-action=create-task], [data-action=inspect-repo], [data-preview-remove]').forEach(el => { el.disabled = true; });
+    app.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>('form input, form textarea, form select, form button, [data-edit-agent], [data-action=edit-mission], [data-action=add-agent], [data-action=import-template], [data-action=create-task], [data-action=inspect-repo], [data-preview-remove], [data-remove-worktree], [data-remove-worktree-confirm]').forEach(el => { el.disabled = true; });
   }
   if (view === 'office') mountOffice();
   app.querySelectorAll<HTMLButtonElement>('button:not([id])').forEach((button, index) => { button.id = 'workspace-control-' + index; });
@@ -642,7 +653,7 @@ function openModal(next: Modal): void {
   returnFocusId = (document.activeElement as HTMLElement)?.id ?? '';
   if (historyLoadingId && next.kind === 'task') { toast('Wait for the recorded checkpoint to finish loading.', true); return; }
   if (replaying() && ['mission', 'agent', 'add-agent', 'create-task'].includes(next.kind)) { toast('Return to live before changing the workspace.', true); return; }
-  if (next.kind === 'task' && (modal?.kind !== 'task' || modal.id !== next.id)) { workbenchTab = 'document'; selectedFilePath = null; filePreview = null; }
+  if (next.kind === 'task' && (modal?.kind !== 'task' || modal.id !== next.id)) { workbenchTab = 'document'; selectedFilePath = null; filePreview = null; worktreeRemovalConfirm = null; }
   modal = next;
   navOpen = false;
   render();
@@ -685,6 +696,9 @@ app.addEventListener('click', event => {
     return;
   }
   if (control.dataset.previewRemove) { void requestAction({ type: 'set_task_preview', taskId: control.dataset.previewRemove, html: null }, [`preview-html-${control.dataset.previewRemove}`]); return; }
+  if (control.dataset.removeWorktree) { const task = state!.tasks.find(t => t.id === control.dataset.removeWorktree); if (task && !replaying()) { worktreeRemovalConfirm = taskKey(task); render(); document.getElementById(`remove-worktree-cancel-${task.id}`)?.focus(); } return; }
+  if (control.dataset.removeWorktreeCancel) { worktreeRemovalConfirm = null; render(); document.getElementById(`remove-worktree-${control.dataset.removeWorktreeCancel}`)?.focus(); return; }
+  if (control.dataset.removeWorktreeConfirm) { worktreeRemovalConfirm = null; void requestAction({ type: 'remove_worktree', taskId: control.dataset.removeWorktreeConfirm }); return; }
 
   if (control.dataset.officeAgent) { selectOfficeItem({ kind: 'agent', id: control.dataset.officeAgent }, true); return; }
   if (control.dataset.officeDepartment) { selectOfficeItem({ kind: 'department', id: control.dataset.officeDepartment }, true); return; }

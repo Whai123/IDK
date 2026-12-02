@@ -17,6 +17,7 @@ async function fixture() {
     checkProviders: async () => [],
     inspectRepository: async () => ({ summary: 'Fixture audit', findings: [] }),
     runProviderTask: async () => ({ exitCode: 0, stdout: 'Fixture report', stderr: '' }),
+    removeWorktree: async () => { throw new Error('The HTTP fixture never removes worktrees.'); },
   }, { scheduler: false });
   const app = createWorkspaceServer(engine, { distDirectory: dist, maxBodyBytes: 2048 });
   await new Promise<void>(resolve => app.server.listen(0, '127.0.0.1', resolve));

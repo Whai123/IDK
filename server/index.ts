@@ -8,6 +8,7 @@ import { WorkspaceStore } from './store.ts';
 import { inspectRepository } from './inspector.ts';
 import { checkProviders, runProviderTask } from './providers.ts';
 import { ArtifactError, listTaskFiles, readTaskFile } from './artifacts.ts';
+import { removeTaskWorktree } from './worktrees.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 
 const mime: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2' };
@@ -123,7 +124,7 @@ export function createWorkspaceServer(engine: WorkspaceEngine, options: { distDi
 async function main(): Promise<void> {
   const port = Number(process.env.STARTUP_PORT ?? 4174);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('STARTUP_PORT must be a TCP port between 1 and 65535.');
-  const engine = await WorkspaceEngine.open(new WorkspaceStore(resolve(process.env.STARTUP_STATE_DIR ?? '.startup-workspace')), { inspectRepository, checkProviders, runProviderTask });
+  const engine = await WorkspaceEngine.open(new WorkspaceStore(resolve(process.env.STARTUP_STATE_DIR ?? '.startup-workspace')), { inspectRepository, checkProviders, runProviderTask, removeWorktree: removeTaskWorktree });
   const app = createWorkspaceServer(engine);
   try { await new Promise<void>((resolveListen, reject) => { app.server.once('error', reject); app.server.listen(port, '127.0.0.1', resolveListen); }); }
   catch (error) { await engine.close(); throw error; }

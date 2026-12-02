@@ -114,6 +114,27 @@ test('task inventory bounds its file count and reports native inspection failure
   } finally { app.task.workspacePath = app.workspace; await app.close(); }
 });
 
+test('the registration check still confirms a task worktree when the porcelain listing exceeds 256 KiB, and still rejects forged pointers', async () => {
+  const app = await fixture();
+  try {
+    // Retained or stale registrations, written the way git worktree add records them, so the listing grows like a long-lived repository's.
+    const head = (await app.git(['rev-parse', 'HEAD'])).stdout.trim(), admin = join(app.repo, '.git', 'worktrees');
+    for (let index = 0; index < 3000; index++) {
+      const entry = join(admin, `retained-${index}`); await mkdir(entry, { recursive: true });
+      await writeFile(join(entry, 'gitdir'), `${join(tmpdir(), `startup-team-task-${index.toString(36).padStart(6, '0')}`, 'workspace', '.git')}\n`);
+      await writeFile(join(entry, 'HEAD'), `${head}\n`); await writeFile(join(entry, 'commondir'), '../..\n');
+    }
+    const listing = await runCommand('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: app.repo, timeoutMs: 30000, outputLimitBytes: 64 * 1024 * 1024 });
+    assert.equal(listing.exitCode, 0); assert.ok(listing.stdout.length > 256 * 1024, 'the fixture listing exceeds the shared 256 KiB inspection cap');
+    await writeFile(join(app.workspace, 'README.md'), '# Changed readme\n');
+    assert.deepEqual((await listTaskFiles(app.state, app.task.id)).files.map(file => file.path), ['README.md']);
+    assert.equal((await readTaskFile(app.state, app.task.id, 'README.md')).content, '# Changed readme\n');
+    const forged = join(app.directory, 'forged'); await mkdir(forged); await copyFile(join(app.workspace, '.git'), join(forged, '.git'));
+    app.task.workspacePath = forged;
+    await assert.rejects(listTaskFiles(app.state, app.task.id), status(403));
+  } finally { app.task.workspacePath = app.workspace; await app.close(); }
+});
+
 test('HTTP preview routes isolate HTML scripts and use captured replay data without live file reads', async () => {
   const app = await fixture();
   app.task.preview = { html: '<!doctype html><script>document.body.dataset.fixture="old"</script><p>Captured old preview</p>', source: 'founder', updatedAt: '2026-01-01T00:00:00Z' };
