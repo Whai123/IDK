@@ -51,6 +51,8 @@ export interface Task {
   workspacePath?: string;
   /** Founder's choice from a "Choose a coherent worktree handoff" decision: the prerequisite worktree to continue in. */
   handoffWorkspacePath?: string;
+  /** Set by the founder's task_action pause: answering a linked decision leaves the task paused until the founder resumes it. Cleared on resume and dismiss; absent on engine pauses and older saved tasks. */
+  pausedByFounder?: boolean;
   createdAt: string;
   updatedAt: string;
 }

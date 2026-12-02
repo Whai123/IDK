@@ -259,7 +259,7 @@ export class WorkspaceEngine {
             if (this.job) throw new ActionError('Pause the running provider job before changing repositories.', 409);
             const inspection = await this.adapters.inspectRepository(path);
             state = this.data.live; this.data.activeMode = 'live';
-            if (state.company.repoPath && state.company.repoPath !== path) for (const task of state.tasks) if (!terminal.has(task.status) && task.source === 'repo') { this.data.pausedFrom[task.id] = task.status === 'running' ? 'queued' : task.status; task.status = 'paused'; task.updatedAt = this.time(); }
+            if (state.company.repoPath && state.company.repoPath !== path) for (const task of state.tasks) if (!terminal.has(task.status) && task.source === 'repo') { if (task.status !== 'paused') this.data.pausedFrom[task.id] = task.status === 'running' ? 'queued' : task.status; task.status = 'paused'; task.updatedAt = this.time(); }
             state.company.repoPath = path;
             if (action.mission) this.mission(state, action.mission);
             state.providers = await this.adapters.checkProviders();
@@ -289,7 +289,7 @@ export class WorkspaceEngine {
               if (task.status === 'waiting') task.status = 'proposed';
               else if (task.status === 'paused') this.data.pausedFrom[id] = 'proposed';
             }
-            for (const id of decision.taskIds) { const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue; task.requiresDirection = this.directionOpen(state, task); if (task.status === 'paused' && !task.requiresDirection) { task.status = this.data.pausedFrom[id] ?? 'queued'; delete this.data.pausedFrom[id]; } if (!task.requiresDirection) task.missionRevision = state.company.missionRevision; task.updatedAt = this.time(); }
+            for (const id of decision.taskIds) { const task = state.tasks.find((item) => item.id === id); if (!task || terminal.has(task.status)) continue; task.requiresDirection = this.directionOpen(state, task); if (task.status === 'paused' && !task.requiresDirection && !task.pausedByFounder) { task.status = this.data.pausedFrom[id] ?? 'queued'; delete this.data.pausedFrom[id]; } if (!task.requiresDirection) task.missionRevision = state.company.missionRevision; task.updatedAt = this.time(); }
             this.release(state); this.activity(state, 'Direction shared with the team', `${decision.title}: ${decision.answer}`, decision.departmentId); break;
           }
           case 'create_task': {
@@ -324,9 +324,9 @@ export class WorkspaceEngine {
                 if (state.mode === 'live' && task.runType === 'cli' && !state.company.repoPath) throw new ActionError('Connect a repository first.', 409);
                 this.data.unstartedTaskIds = this.data.unstartedTaskIds?.filter((id) => id !== task.id);
                 task.status = 'queued'; break;
-              case 'pause': if (!['proposed', 'queued', 'running', 'waiting'].includes(task.status)) throw new ActionError('This task cannot be paused.', 409); this.data.pausedFrom[task.id] = task.status === 'running' ? 'queued' : task.status; this.abortTask(task.id); task.status = 'paused'; break;
-              case 'resume': if (task.status !== 'paused') throw new ActionError('Only a paused task can be resumed.', 409); if (task.requiresDirection) throw new ActionError('Answer the shared direction decision first.', 409); if (state.mode === 'live' && !this.taskMatchesRepo(state, task)) throw new ActionError('Reconnect this task’s repository before resuming it.', 409); task.status = this.dependenciesDone(state, task) ? (this.data.pausedFrom[task.id] ?? 'queued') : 'waiting'; delete this.data.pausedFrom[task.id]; state.runtime.error = null; break;
-              case 'dismiss': if (['done', 'dismissed'].includes(task.status)) throw new ActionError('This task is already closed.', 409); this.abortTask(task.id); task.status = 'dismissed'; for (const [key, id] of Object.entries(this.data.findingTaskIds)) if (id === task.id && !this.data.dismissedFindingKeys.includes(key)) this.data.dismissedFindingKeys.push(key); break;
+              case 'pause': if (!['proposed', 'queued', 'running', 'waiting'].includes(task.status)) throw new ActionError('This task cannot be paused.', 409); this.data.pausedFrom[task.id] = task.status === 'running' ? 'queued' : task.status; this.abortTask(task.id); task.status = 'paused'; task.pausedByFounder = true; break;
+              case 'resume': if (task.status !== 'paused') throw new ActionError('Only a paused task can be resumed.', 409); if (task.requiresDirection) throw new ActionError('Answer the shared direction decision first.', 409); if (state.mode === 'live' && !this.taskMatchesRepo(state, task)) throw new ActionError('Reconnect this task’s repository before resuming it.', 409); task.status = this.dependenciesDone(state, task) ? (this.data.pausedFrom[task.id] ?? 'queued') : 'waiting'; delete this.data.pausedFrom[task.id]; delete task.pausedByFounder; this.release(state); state.runtime.error = null; break;
+              case 'dismiss': if (['done', 'dismissed'].includes(task.status)) throw new ActionError('This task is already closed.', 409); this.abortTask(task.id); task.status = 'dismissed'; delete task.pausedByFounder; for (const [key, id] of Object.entries(this.data.findingTaskIds)) if (id === task.id && !this.data.dismissedFindingKeys.includes(key)) this.data.dismissedFindingKeys.push(key); break;
             }
             task.updatedAt = this.time(); this.activity(state, `Task ${action.action === 'accept' ? 'accepted' : action.action === 'dismiss' ? 'dismissed' : action.action === 'pause' ? 'paused' : action.action === 'resume' ? 'resumed' : 'queued'}`, task.title, task.departmentId); break;
           }

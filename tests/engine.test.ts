@@ -355,12 +355,15 @@ test('a chosen handoff worktree survives a re-run after the provider reports its
   assert.ok(!engine.getState().decisions.some((decision) => decision.title === 'Choose a coherent worktree handoff' && decision.status === 'open'));
 });
 
-test('holding the handoff of a paused task restores it to proposed rather than re-queuing it', async (t) => {
+test('holding the handoff of a founder-paused task keeps it paused, then resumes it to proposed rather than re-queuing it', async (t) => {
   const { engine, calls } = await fixture(t, divergentWorktrees());
   await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
   await waitFor(() => engine.getState().tasks[2].status === 'waiting');
   await engine.dispatch({ type: 'task_action', taskId: 'combined', action: 'pause' });
   await engine.dispatch({ type: 'resolve_decision', decisionId: openDecisionFor(engine.getState(), 'combined')!.id, optionId: 'handoff:hold' });
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(engine.getState().tasks[2].status, 'proposed'); assert.equal(engine.getState().tasks[2].handoffWorkspacePath, undefined); assert.equal(calls.length, 0);
+  assert.equal(engine.getState().tasks[2].status, 'paused'); assert.equal(engine.getState().tasks[2].handoffWorkspacePath, undefined); assert.equal(calls.length, 0);
+  await engine.dispatch({ type: 'task_action', taskId: 'combined', action: 'resume' });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(engine.getState().tasks[2].status, 'proposed'); assert.equal(calls.length, 0);
 });
