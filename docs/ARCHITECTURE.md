@@ -17,7 +17,7 @@ For user-facing behaviour, see the [README](../README.md), [WORKSPACE_VIEWS.md](
 | `server/providers.ts` | `runCommand` (spawn with no shell, bounded output, cancellable), `checkProviders`, `runProviderTask` (worktree, prompt, CLI run, evidence capture). |
 | `server/artifacts.ts` | Read-only inventory and reads of changed files in a task's retained worktree (`listTaskFiles`, `readTaskFile`). `ArtifactError`. |
 | `server/inspector.ts` | `inspectRepository`: evidence-only repository scan that produces proposal findings. Never runs project scripts. |
-| `src/main.ts` | The whole UI: module-level state, `render()` (full `innerHTML` swap), delegated event handlers, API calls, replay mode, workbench, preview iframe. |
+| `src/main.ts` | The whole UI: module-level state, `render()` (an `innerHTML` swap that keeps a live preview iframe), delegated event handlers, API calls, replay mode, workbench, preview iframe. |
 | `src/mission-map.ts` | Pure functions: the UI's `inferTaskStage`, `describeHandoff`, `decisionImpact`, and the SVG/HTML string `renderMissionMap`. |
 | `src/office-scene.ts` | Three.js 3D office (`createOfficeScene` → `OfficeSceneController`). Lazy-loaded into its own chunk. |
 | `src/lib/types.ts` | **Shared wire types** used by server, client, scripts and tests (`WorkspaceState`, `Task`, `WorkspaceAction`, …). |
@@ -83,7 +83,7 @@ During development the browser talks to Vite on `:5173`, which proxies `/api` to
 2. `server/index.ts` checks `Host`, `Origin` and `sec-fetch-site`, parses at most 256 KiB of JSON, and calls `engine.dispatch(body)`.
 3. `dispatch` runs `validateAction` (outside the lock). Then, inside `locked()`, it deep-clones `this.data` as a rollback point and applies the start guards, so the task becomes `queued`. It then calls `refresh()` and `persist('task_action', …)`, which records a checkpoint and saves atomically, then `emit()` to SSE subscribers and `pump()`.
 4. The HTTP response carries `{state, notice?}`. Every open `/api/events` stream receives the same state.
-5. `pump()` picks the first eligible queued `cli` task and starts `runJob` without awaiting it. The job has three phases:
+5. `pump()` picks the first eligible queued `cli` task that has an available agent and starts `runJob` without awaiting it. The job has three phases:
    1. A locked reservation that re-checks every gate, sets the task to `running` and persists `provider_started`.
    2. An **unlocked** `runProviderTask` call (worktree plus CLI).
    3. A locked result apply that moves the task to `review`, `waiting` or `failed`. It may also create a QA task, then calls `release()`, persists `provider_*` and emits.
@@ -98,7 +98,7 @@ All shared wire types live in `src/lib/types.ts`. Changing one changes the wire 
 | Type | Key fields / notes |
 |---|---|
 | `WorkspaceState` | `schemaVersion: 1`, `mode: 'demo'\|'live'`, `company {name, mission, missionRevision, repoPath}`, `departments[]`, `agents[]`, `tasks[]`, `decisions[]`, `messages[]`, `activity[]`, `providers[]`, `config: RuntimeConfig`, `runtime {status, lastCycleAt, nextCycleAt, activeTaskId, error}` |
-| `Task` | `status: TaskStatus`, `departmentId`, `agentId\|null`, `dependsOn: string[]`, `handoff?: 'delivery'\|'acceptance'`, `stage?`, `requiresDirection`, `evidence[]`, `artifact` (accumulated output text), `workspacePath?` (retained worktree, set only from provider results), `handoffWorkspacePath?` (founder's worktree-handoff choice), `preview? {html, source, updatedAt}`, `source: 'sample'\|'repo'\|'founder'`, `runType: 'sample'\|'audit'\|'cli'`, `missionRevision` |
+| `Task` | `status: TaskStatus`, `departmentId`, `agentId\|null`, `dependsOn: string[]`, `handoff?: 'delivery'\|'acceptance'`, `stage?`, `requiresDirection`, `evidence[]`, `artifact` (accumulated output text), `workspacePath?` (retained worktree, set only from provider results), `handoffWorkspacePath?` (founder's worktree-handoff choice), `pausedByFounder?` (set by the `pause` action, cleared by `resume` and `dismiss`; decision release does not restore such a task), `preview? {html, source, updatedAt}`, `source: 'sample'\|'repo'\|'founder'`, `runType: 'sample'\|'audit'\|'cli'`, `missionRevision` |
 | `Decision` | `status: 'open'\|'resolved'`, `options[]`, `recommendationId`, `taskIds[]` (the tasks it gates), `answer`, `answeredAt`, `source` |
 | `Evidence` | `kind: 'file'\|'command'\|'report'\|'diff'`, `source: 'sample'\|'observed'\|'agent'`. Observed evidence and agent claims are kept apart on purpose. |
 | `Agent` | `departmentId`, `provider: 'claude'\|'codex'`, `enabled` |
@@ -118,7 +118,7 @@ interface PersistedWorkspace {
   demo: WorkspaceState; live: WorkspaceState;
   findingTaskIds: Record<string, string>;  // `${repoPath}\0${key}` -> taskId (findings, 'workspace-audit', `qa:${parentId}`)
   dismissedFindingKeys: string[];          // keys never re-proposed for that repo path
-  pausedFrom: Record<string, TaskStatus>;  // status to restore on resume / decision release
+  pausedFrom: Record<string, TaskStatus>;  // status to restore on resume / decision release (release skips founder-paused tasks)
   unstartedTaskIds?: string[];             // founder-created tasks never started -> release() returns them to 'proposed'
   history?: Record<'demo'|'live', { checkpoints: HistoryCheckpoint[]; droppedCount: number }>; // newest first
 }
@@ -153,16 +153,19 @@ stateDiagram-v2
     queued --> paused: pause, mission change or repo switch
     running --> paused: pause, mission change, forced pause
     waiting --> paused: pause, mission change or repo switch
-    paused --> queued: resume or resolve_decision, restores pausedFrom
-    paused --> waiting: resume with unmet dependencies
+    paused --> queued: resume, or resolve_decision unless pausedByFounder, restores pausedFrom
+    paused --> proposed: same, when pausedFrom is proposed (for example a held handoff)
+    paused --> waiting: resume with unmet dependencies, unless pausedFrom is proposed
 ```
 
 Rules not shown in the diagram:
 
 - **`dismiss`** works from any status except `done` and `dismissed`.
 - In demo, `run_demo_cycle` moves `running → review` without calling a provider.
-- **Repo switch.** `connect_repo` to a different path pauses every non-terminal `source:'repo'` task, including tasks that are already `paused`.
-- `paused` restores the status saved in `pausedFrom`, which is usually `proposed`, `queued` or `waiting`; `queued` is the default. It can also be `paused`: `connect_repo` has no already-paused guard (unlike `mission()`), so switching repos away and back overwrites the saved status of paused repo tasks. The first restore (`resume` or decision release) then leaves the task `paused` and clears the entry, and the next one falls back to `queued`.
+- **Repo switch.** `connect_repo` to a different path pauses every non-terminal `source:'repo'` task. Like `mission()`, it does not overwrite the `pausedFrom` of a task that is already `paused`.
+- `paused` restores the status saved in `pausedFrom` (`pausedStatus()`), which is usually `proposed`, `queued` or `waiting`; `queued` is the default. Workspaces saved by older versions can hold `paused` there; both restores treat it as missing.
+- **Founder pauses.** The `pause` action sets `pausedByFounder`. `resolve_decision` still clears such a task's direction gate and updates its `missionRevision`, but leaves it `paused` until the founder resumes it. Engine pauses (mission change, repo switch, forced pauses) and older saved tasks have no marker and are restored as before.
+- `resume` restores `pausedFrom` (keeping `proposed` even if a prerequisite was reopened meanwhile) and then calls `release()`, so a task whose blockers cleared while it was paused moves on to `queued` (or `proposed` if never started).
 - **"Terminal" statuses** are `done`, `dismissed`, `review` and `failed` (the `terminal` set in `engine.ts`). Mission changes, repo switches and decision resolution skip tasks in these statuses. `src/mission-map.ts` has its own copy, `terminalStatuses`.
 - **Forced pauses of `running`** happen in four places: server start recovery in `open()`, `set_mode demo` and `reset_demo` while a job runs, `set_config` with `paused` or with `allowProviderRuns:false`, and `close()`.
 
@@ -195,7 +198,7 @@ Rules not shown in the diagram:
 2. Records a `baseline` checkpoint for any mode that has no history.
 3. Recovers live `running` tasks to `paused`, with runtime `interrupted`.
 4. Runs `adapters.checkProviders()`. This spawns the CLIs before the port is bound. Live statuses are copied into demo.
-5. Persists `recovery` or `workspace_opened`.
+5. Persists `recovery` or `workspace_opened`. The save always happens, but a plain restart records no checkpoint (see `checkpointView` below); recovery records one in live.
 6. Starts a 1 s `setInterval(tick)` unless `scheduler: false`.
 
 `close()` invalidates and aborts the job, pauses live `running` tasks, persists `shutdown` and then waits up to 5 s for the job.
@@ -215,8 +218,11 @@ Rules not shown in the diagram:
   7. Calls `emit()` and `pump()`, then returns `{state, notice?}`.
 
   Any throw restores `before`. The rollback cannot undo an `AbortController.abort()` that has already fired.
-- `persist()` records a checkpoint only for modes whose state actually changed, compared as JSON against `this.persisted`, or for modes it is forced to record. Switching `activeMode` alone records nothing.
-- **Persistence failures.** Only `dispatch` rolls back; `persist()` itself restores only `data.history`. If a save fails in a `runJob` phase, the in-memory task change (running, review, failed) stays, `emit()` is skipped, and memory and `workspace.json` diverge until a later save succeeds. The job's error-path save failure is swallowed by `.catch(() => {})`. In `tick()`, if the `inspection_error` save also fails, the error (with the save failure appended) and the backed-off `nextCycleAt` stay in memory and are still emitted; the scheduler timer catches anything else `tick()` rejects with and logs it.
+- `persist()` records a checkpoint only for modes whose state actually changed, or for modes it is forced to record. It compares `checkpointView()` of each mode against `this.persisted`, which ignores `providers[].checkedAt` and `runtime.nextCycleAt`: a restart re-checks providers and re-arms the schedule, and neither alone is worth a checkpoint. Switching `activeMode` alone records nothing.
+- **Persistence failures.** Only `dispatch` rolls back; `persist()` itself restores only `data.history`.
+  - `runJob` saves (`handoff_blocked`, `provider_started`, the result and `provider_error`) go through `persistJob()`. On a failed save it keeps the in-memory change (a provider run cannot be undone), adds "<change> could not be saved: <error>" to a private `unsaved` set, logs it and returns, so `emit()` still runs and the job slot is released. A start that could not be saved still runs.
+  - `getState()` appends `unsaved` reports to the live `runtime.error`. They are never written to `workspace.json`; the next successful save also saves the kept changes, so `persist()` clears them.
+  - In `tick()`, if the `inspection_error` save also fails, the error and the backed-off `nextCycleAt` stay in memory and the save failure is shown as an unsaved report. After `close()`, `tick()`'s error handler changes and saves nothing. The scheduler timer catches anything else `tick()` rejects with and logs it.
 
 **Dependencies and handoffs** (`dependenciesDone`):
 
@@ -230,7 +236,7 @@ Rules not shown in the diagram:
   - The decision offers one `handoff:worktree:<parentId>` option per distinct parent worktree, plus `handoff:hold`.
   - Choosing a worktree records it as the task's `handoffWorkspacePath` (the parent's recorded string). Reservations accept it as long as it is still one of the parents' paths, including re-runs after the provider has stored its canonical path in `workspacePath`. `task.workspacePath` stays unset until a provider actually adopts the worktree.
   - `handoff:hold`, or a free-text answer without an option, clears `handoffWorkspacePath` and returns a `waiting` task to `proposed` (a `paused` one gets `pausedFrom: 'proposed'`) instead of re-queuing it into the same block.
-- **Upstream worktree.** It is the chosen path, else `workspaces[0]`, else `task.workspacePath`. That is how a re-run after direction continues in its own earlier worktree.
+- **Upstream worktree.** It is the chosen path, else `workspaces[0]`, else `task.workspacePath`. That is how a re-run after direction continues in its own earlier worktree. If that own worktree is gone (the result has `upstreamMissing`), the engine clears `task.workspacePath` so the next Start creates a fresh one; a missing prerequisite worktree is not cleared.
 - **Re-review.** If the job used an upstream worktree and `result.worktreeChanged !== false` (including `undefined`), every `done` parent that shares that path goes back to `review` with a `diff` evidence entry "Acceptance needs another review". This happens even for failed or invalidated jobs.
 
 **Decisions and direction gating.**
@@ -242,12 +248,12 @@ Rules not shown in the diagram:
 - `resolve_decision`:
   - The decision must be `open`, otherwise 409. The option `revise` requires `answer` text.
   - It stores `answer = "label: text"` and pushes a founder message "Shared direction — …", which becomes provider context.
-  - Each linked non-terminal task that is no longer gated gets the current `missionRevision`; those that are `paused` also return to their `pausedFrom` status (default `queued`).
+  - Each linked non-terminal task that is no longer gated gets the current `missionRevision`; those that are `paused` without `pausedByFounder` also return to their `pausedFrom` status (default `queued`). Founder-paused tasks stay paused until `resume`.
   - Finally it calls `release()`.
 - `release(state)`:
   - Recomputes `requiresDirection` for every task from the open decisions.
   - Moves each `waiting` task with satisfied dependencies to `proposed` if its id is in `unstartedTaskIds`, otherwise to `queued`, where `pump()` may run it automatically.
-  - The `resume` action never calls `release()`.
+  - The `resume` action also calls `release()`.
 
 **Mission changes** (`mission()`, triggered by `set_mission`, by `connect_repo` with `mission`, and by `import_template`):
 
@@ -264,12 +270,12 @@ Rules not shown in the diagram:
 
 **Scheduler and provider queue.**
 
-- `tick()` does nothing outside live mode. When `autoInspect` is on, the team is not paused, a repo is connected and `nextCycleAt` has passed, it dispatches `inspect_repo`; an error is recorded as `inspection_error`. Every tick then calls `pump()`.
+- `tick()` does nothing outside live mode. When `autoInspect` is on, the team is not paused, a repo is connected and `nextCycleAt` has passed, it dispatches `inspect_repo`; an error is recorded as `inspection_error` (a repeat of the same error adds no checkpoint), unless `close()` ran meanwhile. Every tick then calls `pump()`.
 - `set_config` always resets `nextCycleAt = null`, which restarts the cycle.
 - `pump()` runs **at most one job**, in live mode only, and only with `allowProviderRuns` on and a repo connected.
-  - It picks the first `queued` `cli` task, in array order, that is ungated, has its dependencies done and matches the repo.
+  - It picks the first `queued` `cli` task, in array order, that is ungated, has its dependencies done, matches the repo and has an available agent.
   - If the assigned agent is disabled, it falls back to any enabled agent in the same department, and `runJob` overwrites `task.agentId` with that agent.
-  - If no enabled agent is available for that first task, `pump()` starts nothing, and later queued tasks also wait (head-of-line blocking).
+  - Queued tasks with neither an enabled assigned agent nor an enabled agent in their department are skipped, so they do not block later runnable tasks; they run once an agent is enabled.
 - `runJob`:
   - Phase 1 re-checks every gate. If any gate fails, the task stays `queued`.
   - Phase 3 appends output (stdout, stderr and error, clipped to 250 000 characters) to `task.artifact`.
@@ -311,8 +317,9 @@ Only fixed `detail` strings are returned. Raw status output, which can include a
 1. Re-checks the provider and requires `installed && authenticated === true`. **Unknown auth blocks the run.**
 2. The connected repo must have a commit (`git rev-parse --verify HEAD`) and must be **completely clean** (`git status --porcelain=v1 -z --untracked-files=normal`); untracked files count as dirty.
 3. Chooses the workspace:
-   - **Inherited** (`upstreamWorkspacePath`): the path is realpath'd, must not be the original checkout, and must share the repo's `--git-common-dir` and be its own `--show-toplevel`. The upstream may be dirty by design.
-   - **Fresh**: `mkdtemp(tmpdir()/startup-team-task-)/workspace`, created with `git -c core.hooksPath=<nonexistent> worktree add --detach <ws> HEAD`.
+   - **Inherited** (`upstreamWorkspacePath`): the path is realpath'd, must not be the original checkout, and must share the repo's `--git-common-dir` and be its own `--show-toplevel`. The upstream may be dirty by design. A missing inherited worktree returns `upstreamMissing` with "The inherited task worktree does not exist…" before any provider starts.
+   - **Fresh**: `mkdtemp(tmpdir()/startup-team-task-)/workspace`, created with `git -c core.hooksPath=<nonexistent> worktree add --detach <ws> HEAD`. `workspacePath` is reported only after the add succeeds.
+   - **Missing paths.** Node reports a missing spawn `cwd` as `spawn <cmd> ENOENT`, so the runner is wrapped (`withCwdCheck`) to tell a missing directory from a missing executable. A missing connected repo, inherited worktree, fresh worktree or `TMPDIR` each get their own message; only a missing executable reports "A required native CLI is unavailable".
 4. Takes `snapshotWorkspace` before the run: a SHA-256 of the tracked diff plus `lstat` metadata of untracked files. It never reads their contents.
 5. Runs the CLI with `cwd` set to the worktree and the prompt from `promptFor()` on stdin:
    - Codex: `codex exec --json --sandbox workspace-write --color never -`
@@ -447,7 +454,7 @@ Operator steps are in [LOCAL_PILOT.md](LOCAL_PILOT.md). The module exports `pars
     - It refuses to run during replay.
     - On success it adopts `payload.state` and shows `payload.notice` in the toast area. Unlike `toast()`, it is not auto-dismissed.
     - It closes the modal only for a hard-coded list of action types (`set_mission` from the mission modal, `update_agent`, `add_agent`, `create_task`).
-- **Render suppression.** SSE `open` and `error` re-render only when no preview iframe is present. A `state` event is not rendered during replay. While the Preview tab shows an iframe, a `state` event does not re-render anything (any task, decision or runtime change) unless the previewed task's `preview.html` or `updatedAt` changed; this keeps the iframe from reloading.
+- **Preview iframe retention.** SSE `open`, `error` and `state` events always re-render, except that a `state` event is not rendered during replay. An iframe reloads whenever it leaves the document, so the office detach/reattach pattern does not work for it. Instead, when the open workbench shows a preview iframe and the new markup has one with the same `src` under the same chain of element tags, `swapAroundPreview()` keeps that iframe and its ancestors (the dialog, `.workbench-layout`, `#workbench-tab-panel`) in place and replaces every other node around them. Otherwise `render()` does the plain swap. A changed `src` (new `?version=`, `?path=` or `?checkpoint=`) still loads a new document. A kept dialog is not re-opened with `showModal()`; if the focused control cannot be restored by id, focus moves to the dialog's close button.
 - **Replay mode.**
   - `selectCheckpoint(id)` swaps `state` to the checkpoint snapshot; `liveState` keeps updating in the background.
   - `replaying()` is true while a checkpoint is selected **or loading**. While it is true, every form control and editing button is disabled. `selectCheckpoint` closes any open modal; while the checkpoint loads only the `conversation` modal can open, and once it has loaded the `task` and `conversation` modals can.
@@ -539,13 +546,13 @@ TypeScript settings: `moduleResolution: "Bundler"`, `allowImportingTsExtensions`
 
 | Suite | Covers | Fixture approach |
 |---|---|---|
-| `tests/engine.test.ts` | Demo rules, decisions/release, mission pauses, demo/live separation, finding dedup, template validation, opt-in and serialized provider jobs, queue races, aborts, direction re-runs, the QA handoff, restart recovery, history retention/clipping/shutdown, `create_task`, `set_task_preview`, scheduler save failures, worktree-handoff choices, shared input limits | `fixture(t, {tasks, run, findings})`: temp dir with a non-git `repo/` and a `state/` store; `workspace.json` pre-written with `activeMode:'live'`; fake `EngineAdapters` that record calls (the default fake run returns a `<tmp>/retained` path that does not exist); `{scheduler:false}`, calling `engine.tick()` manually. Helpers `task()` and `waitFor()` |
+| `tests/engine.test.ts`, `tests/engine-pause.test.ts`, `tests/engine-jobs.test.ts` | Demo rules, decisions/release, mission pauses, demo/live separation, finding dedup, template validation, opt-in and serialized provider jobs, queue races, aborts, direction re-runs, the QA handoff, restart recovery, history retention/clipping/shutdown, `create_task`, `set_task_preview`, scheduler save failures, worktree-handoff choices, shared input limits. `engine-pause`: founder pauses, resume re-evaluation, repo-switch `pausedFrom`, legacy restores. `engine-jobs`: `runJob` save failures, the inspection/`close()` race, skipping tasks without an agent, restart checkpoints | `fixture(t, {tasks, run, findings, now})` in `tests/helpers/engine-fixture.ts`: temp dir with a non-git `repo/` and a `state/` store; `workspace.json` pre-written with `activeMode:'live'`; fake `EngineAdapters` that record calls (the default fake run returns a `<tmp>/retained` path that does not exist); `{scheduler:false}`, calling `engine.tick()` manually. Helpers `task()` and `waitFor()` |
 | `tests/http.test.ts` | Origin rejection; 400/413/415/405; the SSE stream; static symlink and `%2e%2e` escapes; the template omits `repoPath` | Real engine with no-op adapters; fake `dist/`; `maxBodyBytes: 2048`; port 0 |
 | `tests/artifacts.test.ts` | Inventory, protected paths, traversal, foreign repo or worktree, symlinks and hard links, size/binary/UTF-8 limits, runner failures (409/503), preview CSP and checkpoint previews | Real git repo plus `git worktree add --detach`; preview routes use a duck-typed fake engine |
-| `tests/adapters.test.ts` | Sanitized provider status, the inspector, dirty/unborn repo refusal, exact CLI argv, command evidence, direction parsing, prompt decisions, timeout/truncation errors, upstream validation, worktree comparison, `runCommand` abort and cap | Real git repos from `repository(commit)`; `providerRunner()` stubs `claude`/`codex` (including `--version`, `login` and `auth`, because `runProviderTask` re-runs the provider check) and forwards `git` to the real `runCommand`; `input()` builds the task input; `cleanup()` removes the worktrees. No model CLI ever runs |
+| `tests/adapters.test.ts` | Sanitized provider status, the inspector, dirty/unborn repo refusal, exact CLI argv, command evidence, direction parsing, prompt decisions, timeout/truncation errors, upstream validation, worktree comparison, `runCommand` abort and cap, failed worktree add, deleted repo/worktrees, missing `TMPDIR` and missing-CLI classification | Real git repos from `repository(commit)`; `providerRunner()` stubs `claude`/`codex` (including `--version`, `login` and `auth`, because `runProviderTask` re-runs the provider check) and forwards `git` to the real `runCommand`; `input()` builds the task input; `cleanup()` removes the worktrees. No model CLI ever runs |
 | `tests/local-pilot.test.ts` | Argument parsing, readiness-only default, the two-job mission, refusals, outcomes, the read-only viewer | Temp repo whose `.gitignore` contains `.startup-os/`; a strict runner that forwards `git` to the real `runCommand`, answers `codex --version` and `codex login status`, and throws on any other native command |
 | `tests/mission-map.test.ts` | `inferTaskStage`, `describeHandoff`, `decisionImpact`, `renderMissionMap` escaping and edges | Pure, over `createState('live')` and one `createState('demo')` render |
-| `tests/workspace.spec.ts` | UI flows: decisions, mission, repo connect/dismiss, mobile overflow, 3D office and its WebGL fallback, mission inspector, preview sandbox, timeline replay. The template round-trip goes through the API only; the UI export/import path and `office-ui-fallback` are untested | `npm run dev` with an isolated `STARTUP_STATE_DIR`; the API is called directly at a hard-coded `http://127.0.0.1:4174`; `beforeEach` runs `reset_demo` and pauses |
+| `tests/workspace.spec.ts` | UI flows: decisions, mission, repo connect/dismiss, mobile overflow, 3D office and its WebGL fallback, mission inspector, preview sandbox, the preview kept live (and focus kept in the workbench) across unrelated updates, timeline replay, form limits and provider labels. The template round-trip goes through the API only; the UI export/import path and `office-ui-fallback` are untested | `npm run dev` with an isolated `STARTUP_STATE_DIR`; the API is called directly at a hard-coded `http://127.0.0.1:4174`; `beforeEach` runs `reset_demo` and pauses |
 
 Running a subset:
 
@@ -647,11 +654,9 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 - `locked()` is not reentrant. Never await `dispatch()` or `locked()` inside a locked operation.
 - `connect_repo` and `inspect_repo` run the repository inspection inside the global lock, and `connect_repo` also runs the provider check there. A slow inspection blocks every action and the application of provider results.
 - A repo finding that requires direction is **not** added to `unstartedTaskIds`. When the founder answers, it goes to `queued`, and with `allowProviderRuns` on it runs automatically. Founder-created tasks go back to `proposed` instead.
-- `resume` does not call `release()`, so a resumed task can sit in `waiting` until some other action triggers it.
 - Turning off `allowProviderRuns`, or pausing, does not dequeue `queued` tasks. Turning runs back on starts them immediately.
 - Founder-created tasks match any repo. After `connect_repo` to a new path, only `source:'repo'` tasks are paused.
 - `task.artifact` and `messages` grow without bound. Only `activity` is capped (250). Every dispatch deep-clones all data, history included, and every persist rewrites the whole pretty-printed file with fsync.
-- Every server start re-checks providers. That changes `checkedAt`, so it usually records a `workspace_opened` checkpoint for both modes and uses up the 80-entry retention.
 - After `close()`, a provider job's result phase can still persist. `close()` waits at most 5 s for it.
 - Several rules are implemented more than once and do not agree:
   - The QA-agent role regex in `createQA` (`/quality|\bqa\b|test/i`) differs from the engineering "verify" regexes in the two `inferTaskStage` implementations (`server/seed.ts`, `src/mission-map.ts`), which also differ from each other.
@@ -660,8 +665,7 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 **Providers, worktrees, files**
 
 - When provider auth is `null` (unknown), every run is blocked.
-- Any `ENOENT` inside `runProviderTask` is reported as "A required native CLI is unavailable", even when it comes from `realpath` or `mkdtemp`.
-- `workspacePath` is set before `git worktree add` runs, so a failed add still records a path that may not exist.
+- A failed or interrupted `git worktree add` reports no `workspacePath`, but its `mkdtemp` directory is left in `tmpdir()`.
 - Worktrees pile up in `tmpdir()` and in `git worktree list`. Once the porcelain listing passes 256 KiB, file inspection fails. Usually it fails with 409, because `runCommand` kills git mid-write and the `git()` helper sees a non-zero exit. It returns 403 ("not a registered retained worktree") only if git finished before the kill.
 - A diff over 1 MiB is truncated and usually killed, recording "Diff inspection failed" or a truncated "Tracked file diff". Either way the comparison is incomplete and `worktreeChanged` is true.
 - Claude runs never produce per-command evidence; only Codex `command_execution` events do. Both still get the bookkeeping `command` entries shown in the Checks tab.
@@ -675,10 +679,10 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 
 **Client**
 
-- `render()` is a full `innerHTML` swap. Escape everything, and keep the office host detach/reattach pattern intact.
+- `render()` is an `innerHTML` swap. Escape everything, and keep the office host detach/reattach pattern intact.
+- Never re-insert the preview iframe or one of its ancestors (with `appendChild`, `replaceWith` or `innerHTML` on an ancestor): it reloads and loses its in-page state. Changing the preview's markup nesting makes `swapAroundPreview()` fall back to a full swap, which also reloads it.
 - Positional `workspace-control-<n>` ids can send focus restoration to the wrong button when lists reorder.
 - `main.ts` depends on exact markup strings: `<div class="mission-map-scroll">` and the first `<h3>` of the office inspector.
-- While the Preview tab shows an iframe, SSE `state` events do not re-render the UI at all (any task, decision or runtime change) unless the previewed task's `preview.html` or `updatedAt` changed. SSE `open`/`error` also skip rendering while the iframe exists.
 - Server notices from `requestAction` are not auto-dismissed; they stay until dismissed or replaced.
 - History is newest first, and the replay scrubber depends on that order.
 - `src/lib/types.ts` is the wire contract and the persisted format at the same time.
@@ -690,10 +694,10 @@ Do not add new POST routes; `/api/actions` is the single mutation endpoint the o
 | Question | Start at |
 |---|---|
 | Why did a task change status? | `dispatch` / `release` / `runJob` in `server/engine.ts`, then the checkpoint `kind` in the Timeline |
-| Why didn't a queued task run? | `pump()` gates: live mode, `allowProviderRuns`, repo, `paused`, `requiresDirection`, `dependenciesDone`, `taskMatchesRepo`, enabled agent (an earlier queued task without one blocks the queue) |
+| Why didn't a queued task run? | `pump()` gates: live mode, `allowProviderRuns`, repo, `paused`, `requiresDirection`, `dependenciesDone`, `taskMatchesRepo`, enabled agent (a task without one is skipped) |
 | Why did a provider run fail before launching? | Early returns in `runProviderTask` (auth, commit, clean repo, upstream identity) |
 | Why is a file missing from the workbench? | `protectedPath`, `--exclude-standard`, the `MAX_FILES` cap, the worktree registration check in `server/artifacts.ts` |
-| Why didn't the UI update? | SSE render-suppression branches at the bottom of `src/main.ts`, replay mode, the office `update()` signature |
+| Why didn't the UI update? | The SSE handlers at the bottom of `src/main.ts`, replay mode, `swapAroundPreview()`, the office `update()` signature |
 
 ---
 
