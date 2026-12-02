@@ -23,6 +23,8 @@ const terminal = new Set<TaskStatus>(['done', 'dismissed', 'review', 'failed']);
 // Option ids of the "Choose a coherent worktree handoff" decision. A chosen worktree is recorded as the task's handoffWorkspacePath.
 const HANDOFF_HOLD = 'handoff:hold';
 const HANDOFF_WORKTREE = 'handoff:worktree:';
+// Every server start re-checks providers, which changes their checkedAt; that alone is not a workspace change worth a checkpoint.
+function checkpointView(state: WorkspaceState): string { return JSON.stringify({ ...state, providers: state.providers?.map(({ checkedAt: _checkedAt, ...provider }) => provider) }); }
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ActionError('Expected a JSON object.');
   return value as Record<string, unknown>;
@@ -137,10 +139,16 @@ export class WorkspaceEngine {
   }
   private async persist(kind: string, title: string, detail: string, forceModes: ('demo' | 'live')[] = []): Promise<void> {
     const before = structuredClone(this.data.history);
-    for (const mode of ['demo', 'live'] as const) if (forceModes.includes(mode) || JSON.stringify(this.persisted[mode]) !== JSON.stringify(this.data[mode])) this.record(mode, kind, title, detail);
+    for (const mode of ['demo', 'live'] as const) if (forceModes.includes(mode) || checkpointView(this.persisted[mode]) !== checkpointView(this.data[mode])) this.record(mode, kind, title, detail);
     try { await this.store.save(this.data); }
     catch (error) { this.data.history = before; throw error; }
     this.persisted = { demo: structuredClone(this.data.demo), live: structuredClone(this.data.live) };
+  }
+  // Saves a provider job's change. A failed save keeps the in-memory change (a provider run cannot be undone), reports it in
+  // runtime.error and logs it instead of rejecting, so the caller still emits and the job slot is released.
+  private async persistJob(kind: string, title: string, detail: string, change: string): Promise<void> {
+    try { await this.persist(kind, title, detail); }
+    catch (error) { const live = this.data.live; live.runtime.error = [live.runtime.error, `${change} could not be saved: ${(error as Error).message}`].filter(Boolean).join(' '); console.error(`${title}: the change could not be saved.`, error); }
   }
   getTemplate(): TeamTemplate {
     const state = this.data[this.data.activeMode];
@@ -367,10 +375,11 @@ export class WorkspaceEngine {
     if (this.closed || this.job || this.data.activeMode !== 'live') return;
     const state = this.data.live;
     if (state.config.paused || !state.config.allowProviderRuns || !state.company.repoPath) return;
-    const task = state.tasks.find((item) => item.status === 'queued' && item.runType === 'cli' && !item.requiresDirection && this.dependenciesDone(state, item) && this.taskMatchesRepo(state, item));
+    const agentFor = (task: Task) => state.agents.find((agent) => agent.id === task.agentId && agent.enabled) ?? state.agents.find((agent) => agent.enabled && agent.departmentId === task.departmentId);
+    // Skip queued tasks without an available teammate so they do not block later runnable ones.
+    const task = state.tasks.find((item) => item.status === 'queued' && item.runType === 'cli' && !item.requiresDirection && this.dependenciesDone(state, item) && this.taskMatchesRepo(state, item) && !!agentFor(item));
     if (!task) return;
-    const assigned = state.agents.find((agent) => agent.id === task.agentId && agent.enabled) ?? state.agents.find((agent) => agent.enabled && agent.departmentId === task.departmentId);
-    if (!assigned) return;
+    const assigned = agentFor(task)!;
     const job = { taskId: task.id, controller: new AbortController(), invalidated: false, promise: null as Promise<void> | null }; this.job = job;
     job.promise = this.runJob(job, task.id, assigned.id).finally(() => { if (this.job === job) this.job = null; this.pump(); });
   }
@@ -393,7 +402,7 @@ export class WorkspaceEngine {
           });
           options.push({ id: HANDOFF_HOLD, label: 'Hold this task', description: 'Return it to proposed without running a provider. Start it again after deciding how to combine the prerequisite changes.' });
           task.status = 'waiting'; this.ask(state, task, 'Choose a coherent worktree handoff', 'Accepted prerequisites have missing or different worktrees, and their changes are not combined automatically. Choose which retained worktree this task continues in, or hold it; it will not silently inspect the unchanged checkout.', options);
-          await this.persist('handoff_blocked', 'Worktree handoff needs direction', 'Prerequisites have missing or different worktrees; no downstream provider was invoked.'); this.emit(); return;
+          await this.persistJob('handoff_blocked', 'Worktree handoff needs direction', 'Prerequisites have missing or different worktrees; no downstream provider was invoked.', 'The worktree handoff decision'); this.emit(); return;
         }
         task.status = 'running'; task.agentId = agent.id; task.updatedAt = this.time(); state.runtime.error = null; this.refresh(state);
         const sharedMessages = structuredClone(state.messages);
@@ -403,7 +412,7 @@ export class WorkspaceEngine {
         const decisions = state.decisions.filter((decision) => decision.status === 'resolved').sort((a, b) => rank(a) - rank(b) || (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).map(({ id, title, answer, departmentId, taskIds, answeredAt }) => ({ id, title, answer, departmentId, taskIds, answeredAt }));
         input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal };
         this.activity(state, 'Native provider job started', `${agent.name} (${agent.provider}) is working on ${task.title}. Output will require founder review.`, task.departmentId);
-        await this.persist('provider_started', 'Native provider job started', `${agent.name} (${agent.provider}) started ${task.title}. A start is not a completed or verified result.`); this.emit();
+        await this.persistJob('provider_started', 'Native provider job started', `${agent.name} (${agent.provider}) started ${task.title}. A start is not a completed or verified result.`, 'The provider job start'); this.emit();
       });
       if (!input) return;
       const result = await this.adapters.runProviderTask(input);
@@ -432,15 +441,15 @@ export class WorkspaceEngine {
         this.release(state);
         task.updatedAt = this.time(); state.runtime.activeTaskId = null; this.refresh(state);
         this.activity(state, job.invalidated ? 'Interrupted output retained' : task.status === 'review' ? 'Provider output ready for review' : task.status === 'waiting' ? 'Provider needs founder direction' : 'Provider job failed', `${task.title}. ${result.workspacePath ? 'Isolated worktree retained for inspection.' : 'No successful validation is claimed.'}`, task.departmentId);
-        await this.persist(job.invalidated ? 'provider_interrupted' : task.status === 'failed' ? 'provider_failed' : task.status === 'waiting' ? 'provider_direction' : 'provider_completed', job.invalidated ? 'Interrupted output retained' : task.status === 'failed' ? 'Provider job failed' : task.status === 'waiting' ? 'Provider needs founder direction' : 'Provider output ready for review', `${task.title}. Provider output and recorded evidence are retained; a provider exit is not proof that tests passed.`); this.emit();
+        await this.persistJob(job.invalidated ? 'provider_interrupted' : task.status === 'failed' ? 'provider_failed' : task.status === 'waiting' ? 'provider_direction' : 'provider_completed', job.invalidated ? 'Interrupted output retained' : task.status === 'failed' ? 'Provider job failed' : task.status === 'waiting' ? 'Provider needs founder direction' : 'Provider output ready for review', `${task.title}. Provider output and recorded evidence are retained; a provider exit is not proof that tests passed.`, 'The provider job result'); this.emit();
       });
     } catch (error) {
       await this.locked(async () => {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId);
         if (task && !job.invalidated && task.status === 'running') { task.status = 'failed'; task.updatedAt = this.time(); task.artifact = [task.artifact, `Job failed: ${(error as Error).message}`].filter(Boolean).join('\n\n'); }
         state.runtime.error = (error as Error).message; this.refresh(state);
-        await this.persist('provider_error', 'Provider job error recorded', (error as Error).message); this.emit();
-      }).catch(() => {});
+        await this.persistJob('provider_error', 'Provider job error recorded', (error as Error).message, 'The error'); this.emit();
+      }).catch((failure: unknown) => { console.error('Provider job error could not be recorded:', failure); });
     }
   }
 
@@ -452,7 +461,9 @@ export class WorkspaceEngine {
       catch (error) {
         // Record the failure and back off until the next cycle. If saving fails too (for example, the disk is full),
         // keep the error and back-off in memory and still notify subscribers instead of rejecting out of the timer.
+        // close() may have run meanwhile (the dispatch then rejects with 503); never write over the shutdown state.
         await this.locked(async () => {
+          if (this.closed) return;
           const live = this.data.live, message = (error as Error).message;
           live.runtime.error = message; live.runtime.nextCycleAt = new Date(this.now().getTime() + live.config.cycleSeconds * 1000).toISOString();
           try { await this.persist('inspection_error', 'Inspection error recorded', message); }
