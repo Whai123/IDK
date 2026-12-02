@@ -302,3 +302,80 @@ test('native subprocess output limit stops runaway output', async () => {
   assert.equal(result.truncated, true);
   assert.ok(Buffer.byteLength(result.stdout + result.stderr) <= 1024);
 });
+
+test('a failed worktree add reports no workspace path for a worktree that does not exist', async () => {
+  const path = await repository(true);
+  let attempted: string | undefined;
+  let executions = 0;
+  const ordinary = providerRunner(async () => { executions++; return { exitCode: 0, stdout: '', stderr: '' }; });
+  const runner: CommandRunner = async (command, args, options) => {
+    if (command === 'git' && args.includes('worktree') && args.includes('add')) {
+      attempted = args[args.indexOf('--detach') + 1];
+      return { exitCode: 128, stdout: '', stderr: 'fatal: fixture worktree add failure' };
+    }
+    return ordinary(command, args, options);
+  };
+  try {
+    const result = await runProviderTask(input(path, runner));
+    assert.ok(attempted);
+    assert.match(result.error ?? '', /could not create an isolated worktree/);
+    assert.equal(result.workspacePath, undefined);
+    assert.equal(result.worktreeChanged, undefined);
+    assert.ok(!result.evidence?.some(item => item.detail.includes(attempted!)));
+    assert.equal(executions, 0);
+  } finally {
+    if (attempted) await rm(dirname(attempted), { recursive: true, force: true });
+    await cleanup(path);
+  }
+});
+
+test('a deleted inherited worktree is reported as missing, not as a missing native CLI', async () => {
+  const path = await repository(true);
+  let result: ProviderTaskResult | undefined;
+  let executions = 0;
+  const runner = providerRunner(async () => { executions++; return { exitCode: 0, stdout: '', stderr: '' }; });
+  try {
+    result = await runProviderTask(input(path, runner));
+    assert.ok(result.workspacePath);
+    await rm(result.workspacePath, { recursive: true, force: true });
+    const missing = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: result.workspacePath });
+    assert.doesNotMatch(missing.error ?? '', /native CLI/);
+    assert.match(missing.error ?? '', /prerequisite worktree no longer exists/);
+    assert.equal(missing.workspacePath, undefined);
+    assert.equal(executions, 1);
+  } finally {
+    await runCommand('git', ['worktree', 'prune'], { cwd: path });
+    await cleanup(path, result);
+  }
+});
+
+test('an unavailable temporary directory is not reported as a missing native CLI', async () => {
+  const path = await repository(true);
+  const previous = process.env.TMPDIR;
+  const restore = () => { if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous; };
+  let executions = 0;
+  const runner = providerRunner(async () => { executions++; return { exitCode: 0, stdout: '', stderr: '' }; });
+  try {
+    process.env.TMPDIR = join(path, 'missing-temporary-directory');
+    const result = await runProviderTask(input(path, runner));
+    restore();
+    assert.doesNotMatch(result.error ?? '', /native CLI/);
+    assert.match(result.error ?? '', /temporary directory/);
+    assert.equal(result.workspacePath, undefined);
+    assert.equal(executions, 0);
+  } finally {
+    restore();
+    await cleanup(path);
+  }
+});
+
+test('a missing git executable is still reported as an unavailable native CLI', async () => {
+  const path = await repository(true);
+  const ordinary = providerRunner(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+  const runner: CommandRunner = async (command, args, options) => command === 'git' ? runCommand('startup-missing-git-fixture', args, options) : ordinary(command, args, options);
+  try {
+    const result = await runProviderTask(input(path, runner));
+    assert.match(result.error ?? '', /required native CLI is unavailable/);
+    assert.equal(result.workspacePath, undefined);
+  } finally { await cleanup(path); }
+});
