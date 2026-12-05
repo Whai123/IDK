@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, lstat, mkdtemp, readdir, readFile, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { access, lstat, mkdtemp, readdir, readFile, readlink, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
 import { checkProviders, runCommand, runProviderTask } from '../server/providers.ts';
 import type { CommandRunner, ProviderTaskInput, ProviderTaskResult } from '../server/providers.ts';
@@ -596,6 +596,68 @@ test('an agent that rewrites its worktree .git pointer cannot make the server ru
     assert.equal(successorRuns, 0);
     assert.equal(successor.worktreeChanged, true);
     assert.equal(await readFile(marker, 'utf8').catch(() => null), null);
+  } finally { await cleanup(path, result); await rm(outside, { recursive: true, force: true }); }
+});
+
+test('a successor never starts a CLI in a worktree whose .git file reaches the registered gitdir through a symlink an agent made', async () => {
+  const path = await repository(true);
+  let result: ProviderTaskResult | undefined, launches = 0;
+  const launch = providerRunner(async () => { launches++; return { exitCode: 0, stdout: completedReport, stderr: '' }; });
+  try {
+    // The link names the registered gitdir, so the pointer is valid today; the agent could retarget the link later without changing the .git file.
+    result = await runProviderTask(input(path, providerRunner(async (_command, _args, options) => {
+      launches++;
+      const registered = (await readFile(join(options!.cwd!, '.git'), 'utf8')).trim().slice('gitdir: '.length);
+      await symlink(registered, join(options!.cwd!, '.agentlink'));
+      await writeFile(join(options!.cwd!, '.git'), 'gitdir: .agentlink\n');
+      return { exitCode: 0, stdout: completedReport, stderr: '' };
+    })));
+    assert.ok(result.evidence?.some(item => item.label === 'Worktree Git identity changed'));
+    const workspace = result.workspacePath!, registered = await readlink(join(workspace, '.agentlink'));
+    // Git resolves `..` after the link through the link's target, so a path that only spells the gitdir out lexically is refused too.
+    for (const target of ['.agentlink', join(workspace, '.agentlink'), `.agentlink/../${relative(workspace, registered)}`]) {
+      await writeFile(join(workspace, '.git'), `gitdir: ${target}\n`);
+      const successor = await runProviderTask({ ...input(path, launch), upstreamWorkspacePath: workspace });
+      assert.match(successor.error ?? '', /does not point to the Git directory registered for it/, target);
+      assert.equal(successor.worktreeChanged, true);
+    }
+    assert.equal(launches, 1, 'no successor CLI started');
+    // The spellings Git writes still launch: the absolute gitdir, or one relative to the worktree (worktree.useRelativePaths).
+    for (const target of [registered, relative(workspace, registered)]) {
+      await writeFile(join(workspace, '.git'), `gitdir: ${target}\n`);
+      const successor = await runProviderTask({ ...input(path, launch), upstreamWorkspacePath: workspace });
+      assert.equal(successor.error, undefined, target);
+    }
+    assert.equal(launches, 3);
+  } finally { await cleanup(path, result); }
+});
+
+test('an inherited run that changes only files inside a populated submodule still reports the worktree as changed', async () => {
+  const path = await repository(true);
+  const outside = await mkdtemp(join(tmpdir(), 'startup-outside-test-')), library = join(outside, 'library');
+  let result: ProviderTaskResult | undefined;
+  try {
+    await commitSubmodule(path, library);
+    result = await runProviderTask(input(path, providerRunner(async (_command, _args, options) => {
+      const cloned = await runCommand('git', ['clone', '-q', `--separate-git-dir=${join(options!.cwd!, '.subgit')}`, library, join(options!.cwd!, 'sub')], { cwd: options!.cwd! });
+      assert.equal(cloned.exitCode, 0, cloned.stderr);
+      return { exitCode: 0, stdout: completedReport, stderr: '' };
+    })));
+    assert.equal(result.error, undefined);
+    const inherited = await runProviderTask({ ...input(path, providerRunner(async (_command, _args, options) => {
+      await writeFile(join(options!.cwd!, 'sub', 'library.txt'), 'Rewritten inside the submodule only.\n');
+      return { exitCode: 0, stdout: completedReport, stderr: '' };
+    })), upstreamWorkspacePath: result.workspacePath });
+    assert.equal(inherited.error, undefined);
+    assert.equal(inherited.worktreeChanged, true, 'a done predecessor sharing the worktree must be re-reviewed');
+    assert.ok(inherited.evidence?.some(item => item.label === 'Submodule contents not inspected' && item.source === 'observed' && item.detail.includes('sub')));
+    assert.ok(inherited.evidence?.some(item => item.label === 'Task workspace comparison' && item.detail.includes('comparison was incomplete')));
+    // An uninitialised submodule is an empty directory and leaves the comparison complete.
+    const fresh = await runProviderTask(input(path, providerRunner(async () => ({ exitCode: 0, stdout: completedReport, stderr: '' }))));
+    try {
+      assert.equal(fresh.worktreeChanged, false);
+      assert.ok(!fresh.evidence?.some(item => item.label === 'Submodule contents not inspected'));
+    } finally { await runCommand('git', ['worktree', 'remove', '--force', fresh.workspacePath!], { cwd: path }); await rm(dirname(fresh.workspacePath!), { recursive: true, force: true }); }
   } finally { await cleanup(path, result); await rm(outside, { recursive: true, force: true }); }
 });
 

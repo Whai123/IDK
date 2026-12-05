@@ -312,6 +312,40 @@ function worktreeGit(runner: CommandRunner, gitDir: string, workspace: string, a
   return runner('git', ['-c', 'core.fsmonitor=false', ...explicitWorktree(gitDir, workspace), ...args], { timeoutMs: 8000, ...options, cwd: workspace });
 }
 
+/**
+ * Whether a worktree's `.git` file names `gitDir` as Git writes it: `gitdir: ` and the path, absolute or relative to the worktree, read as Git reads it
+ * (trailing line breaks dropped, nothing trimmed). The path is resolved without following symlinks, and `..` may only lead it. Each directory it
+ * passes is then an ancestor of the canonical workspace or of the canonical gitdir, never a symlink an agent made, which it could retarget during a
+ * later run without changing this file.
+ */
+function namesGitDir(pointer: string, workspace: string, gitDir: string): boolean {
+  const target = /^gitdir: ([^\r\n\0]+)[\r\n]*$/.exec(pointer)?.[1];
+  if (!target) return false;
+  const segments = target.split(/[\\/]/);
+  if (segments.slice(segments.findIndex(segment => segment !== '..')).includes('..')) return false;
+  return resolve(workspace, target) === gitDir;
+}
+
+/**
+ * Gitlink paths in the registered index whose submodule checkout holds anything; an uninitialised submodule is an empty or missing directory. Diffs
+ * pass --ignore-submodules=all and the untracked listing never enters a gitlink, so changes under these paths are not seen. Null if they are unknown.
+ */
+async function populatedSubmodules(runner: CommandRunner, gitDir: string, workspace: string): Promise<string[] | null> {
+  try {
+    const index = await worktreeGit(runner, gitDir, workspace, ['ls-files', '--stage', '-z'], { outputLimitBytes: 32 * 1024 * 1024 });
+    if (index.exitCode !== 0 || index.truncated || index.timedOut || index.interrupted) return null;
+    const populated: string[] = [];
+    for (const entry of index.stdout.split('\0')) {
+      const tab = entry.indexOf('\t');
+      if (!entry.startsWith('160000 ') || tab < 0) continue;
+      const path = join(workspace, entry.slice(tab + 1));
+      const info = await lstat(path).catch((error: unknown) => { if (missingPath(error)) return null; throw error; });
+      if (info && (!info.isDirectory() || (await readdir(path)).length)) populated.push(entry.slice(tab + 1));
+    }
+    return populated;
+  } catch { return null; }
+}
+
 async function snapshotWorkspace(path: string, gitDir: string, runner: CommandRunner, existingDiff?: CommandResult, existingUntracked?: CommandResult): Promise<string | null> {
   try {
     const diff = existingDiff ?? await worktreeGit(runner, gitDir, path, WORKTREE_DIFF, { outputLimitBytes: 1024 * 1024 });
@@ -406,10 +440,11 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       if (!gitDir) return failure('Git did not register the isolated worktree it created. Check git worktree list in the connected repository.');
     }
     // The .git file is compared after the run. The CLI's own git commands run in the worktree through it, so it must name the registered gitdir first.
+    // Validated this strictly, an unchanged file after the run also means an unchanged Git identity.
     const pointer = await smallFile(join(workspacePath!, '.git'));
-    const pointerTarget = pointer && /^gitdir: (.+)$/m.exec(pointer)?.[1].trim();
-    if (!pointerTarget || await realpath(resolve(workspacePath!, pointerTarget)).catch(() => null) !== gitDir) return failure('The task worktree’s .git file does not point to the Git directory registered for it in the connected repository, so it was changed outside Git. No provider was started; review the retained worktree.');
+    if (pointer === null || !namesGitDir(pointer, workspacePath!, gitDir)) return failure('The task worktree’s .git file does not point to the Git directory registered for it in the connected repository, so it was changed outside Git. No provider was started; review the retained worktree.');
     records.push(evidence('Isolated task revision', `Base revision: ${baseRevision}\nWorktree: ${workspacePath}`, 'command'));
+    const submodulesBefore = await populatedSubmodules(runner, gitDir, workspacePath!);
     const before = await snapshotWorkspace(workspacePath!, gitDir, runner);
     const result = await runner(input.provider, RUN_ARGS[input.provider], {
       cwd: workspacePath, input: promptFor(input), signal: input.signal,
@@ -428,8 +463,11 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     if (untracked.exitCode === 0 && untracked.stdout) records.push(evidence('New files in retained worktree', `${untracked.stdout.split('\0').filter(Boolean).slice(0, 100).join('\n')}${untracked.truncated ? '\n[File listing truncated.]' : ''}\nNew file contents remain in the worktree; tracked diff does not include them.`, 'file'));
     const identityChanged = await smallFile(join(workspacePath!, '.git')) !== pointer;
     if (identityChanged) records.push(evidence('Worktree Git identity changed', `The worktree's .git file changed during this task; before the run it read:\n${pointer.trim()}\nThe server ignored the changed file: the diff and new-file listing above come from the registered Git directory ${gitDir}. Treat the worktree as changed and review its .git file before using it.`, 'command'));
+    const submodules = await populatedSubmodules(runner, gitDir, workspacePath!);
+    if (submodules?.length) records.push(evidence('Submodule contents not inspected', `These submodule paths have checked-out content:\n${submodules.slice(0, 100).join('\n')}${submodules.length > 100 ? '\n[Listing truncated.]' : ''}\nThe server never runs Git inside a submodule, whose Git config an agent could have written, so changes under these paths are not in the diff or new-file listing. Treat the worktree as changed and inspect them in the retained worktree.`, 'command'));
     const after = identityChanged ? null : await snapshotWorkspace(workspacePath!, gitDir, runner, diff, untracked);
-    const comparisonIncomplete = before === null || after === null;
+    // Before or after the run, checked-out submodule content is beyond the comparison, so it cannot show that the worktree stayed the same.
+    const comparisonIncomplete = before === null || after === null || [submodulesBefore, submodules].some(list => list === null || list.length > 0);
     const worktreeChanged = comparisonIncomplete || before !== after;
     records.push(evidence('Task workspace comparison', comparisonIncomplete ? 'Before/after Git diff or untracked-file metadata comparison was incomplete. Treat the workspace as changed and require renewed review.' : worktreeChanged ? 'The tracked diff or untracked-file metadata changed during this task. Re-review inherited delivery work before acceptance.' : 'The tracked diff and untracked-file metadata were unchanged during this task. This does not prove tests passed and excludes Git-ignored files.', 'command'));
     return {
