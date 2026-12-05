@@ -121,6 +121,9 @@ export class WorkspaceEngine {
   private timer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   private job: { taskId: string; controller: AbortController; invalidated: boolean; promise: Promise<void> | null } | null = null;
+  // Tasks whose job the action being dispatched stops (abortTask). dispatch aborts that job only after the action is saved: a failed save rolls
+  // the action back, so the job keeps running, as the restored state says.
+  private aborting = new Set<string>();
   private persisted: Record<'demo' | 'live', WorkspaceState>;
   // Reports of live changes that could not be saved. getState() shows them with the live error, but they are never saved:
   // the next successful save also saves those changes, so it clears them.
@@ -171,10 +174,14 @@ export class WorkspaceEngine {
     }
     // Older versions did not record repository findings in unstartedTaskIds. A finding that never ran a provider job (no agent evidence) and is
     // still proposed or waiting, also while paused, is recorded now, so answering its direction returns it to 'proposed' instead of queuing it.
+    // The original version could also save a paused finding with pausedFrom 'paused' (a repo switch away and back) or none (a later restore of
+    // that 'paused'); either would restore it as 'queued', so it is recorded too and restores as 'proposed'.
     const findingIds = new Set(Object.entries(engine.data.findingTaskIds).filter(([key]) => !/\0(?:qa:|founder:|workspace-audit$)/.test(key)).map(([, id]) => id));
     for (const task of live.tasks) {
-      const status = task.status === 'paused' ? engine.data.pausedFrom[task.id] : task.status;
-      if (findingIds.has(task.id) && task.source === 'repo' && task.runType === 'cli' && (status === 'proposed' || status === 'waiting') && !task.evidence.some((item) => item.source === 'agent') && !engine.data.unstartedTaskIds?.includes(task.id)) (engine.data.unstartedTaskIds ??= []).push(task.id);
+      const status = task.status === 'paused' ? engine.data.pausedFrom[task.id] : task.status, legacy = task.status === 'paused' && (!status || status === 'paused');
+      if (!findingIds.has(task.id) || task.source !== 'repo' || task.runType !== 'cli' || !(legacy || status === 'proposed' || status === 'waiting') || task.evidence.some((item) => item.source === 'agent')) continue;
+      if (!engine.data.unstartedTaskIds?.includes(task.id)) (engine.data.unstartedTaskIds ??= []).push(task.id);
+      if (legacy) engine.data.pausedFrom[task.id] = 'proposed';
     }
     live.providers = await adapters.checkProviders();
     engine.data.demo.providers = structuredClone(live.providers);
@@ -259,7 +266,8 @@ export class WorkspaceEngine {
     if (state.mode === 'live' && !state.config.paused && state.config.autoInspect && state.company.repoPath) state.runtime.nextCycleAt ??= new Date(this.now().getTime() + state.config.cycleSeconds * 1000).toISOString();
     else state.runtime.nextCycleAt = null;
   }
-  private abortTask(taskId: string): void { if (this.job?.taskId === taskId) { this.job.invalidated = true; this.job.controller.abort(); } }
+  private abortTask(taskId: string): void { if (this.job?.taskId === taskId) this.aborting.add(taskId); }
+  private abortRecorded(): void { for (const id of this.aborting) if (this.job?.taskId === id) { this.job.invalidated = true; this.job.controller.abort(); } this.aborting.clear(); }
 
   private mission(state: WorkspaceState, mission: string): void {
     if (state.company.mission === mission) return;
@@ -505,10 +513,11 @@ export class WorkspaceEngine {
         // After an irreversible change, a failed save must not restore records of what no longer exists: keep the change in memory and report it, as for a provider job.
         if (irreversible) { await this.persistJob(action.type, titles[action.type], detail, irreversible); if (this.unsaved.size) notice = `${notice ?? ''} The change could not be saved; it is kept until a later save succeeds.`.trim(); }
         else await this.persist(action.type, titles[action.type], detail, action.type === 'reset_demo' ? ['demo'] : []);
+        this.abortRecorded();
         if (action.type === 'connect_repo') this.connected = scanned!.connect;
         this.emit(); this.pump();
         return { state: this.getState(), ...(notice ? { notice } : {}) };
-      } catch (error) { this.data = before; throw error; }
+      } catch (error) { this.data = before; this.aborting.clear(); throw error; }
     });
   }
 
@@ -584,6 +593,8 @@ export class WorkspaceEngine {
         task.evidence.push(...(result.evidence ?? []));
         task.evidence.push({ id: randomUUID(), label: `${input!.provider} job result`, detail: `Exit code: ${result.exitCode ?? 'none'}. ${result.interrupted ? 'Interrupted.' : 'Provider output is not proof that tests passed.'}`, kind: 'command', source: 'agent', recordedAt: this.time() });
         task.artifact = boundArtifact([task.artifact, output].filter(Boolean).join('\n\n--- Native job output ---\n\n'));
+        // A job invalidated while its task still shows running (close() stopped it before pausing the task) pauses the task as close() does, so it is never running without a job.
+        if (job.invalidated && task.status === 'running') { task.status = 'paused'; this.data.pausedFrom[task.id] = 'queued'; }
         if (!job.invalidated && task.status === 'running') {
           const successful = result.exitCode === 0 && !result.interrupted && !result.timedOut && !result.truncated && !error;
           if (!successful) task.status = 'failed';
@@ -592,7 +603,8 @@ export class WorkspaceEngine {
           else task.status = 'review';
           state.runtime.error = task.status === 'failed' ? error ?? (result.interrupted ? 'Provider job interrupted.' : `Provider job exited ${result.exitCode ?? 'without a result'}.`) : null;
         }
-        if (input!.upstreamWorkspacePath && result.worktreeChanged !== false) {
+        // Only a run that adopted the upstream worktree reports it as workspacePath (also when it then failed); one refused before that never touched it.
+        if (input!.upstreamWorkspacePath && result.workspacePath && result.worktreeChanged !== false) {
           for (const parent of state.tasks.filter((item) => task.dependsOn.includes(item.id) && item.status === 'done' && item.workspacePath === input!.upstreamWorkspacePath)) {
             parent.status = 'review'; parent.updatedAt = this.time(); parent.evidence.push({ id: randomUUID(), label: 'Acceptance needs another review', detail: result.worktreeChanged ? 'The downstream job changed this retained worktree. Prior acceptance no longer covers its current contents.' : 'The downstream job reused this worktree without a complete unchanged-content proof. Review its current contents before accepting again.', kind: 'diff', source: 'observed', recordedAt: this.time() });
             this.activity(state, 'Prior acceptance invalidated', `${parent.title}: review the retained worktree after the downstream job.`, parent.departmentId);
@@ -609,6 +621,7 @@ export class WorkspaceEngine {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId);
         delete this.data.jobWorkspaces?.[taskId];
         if (task && !job.invalidated && task.status === 'running') { task.status = 'failed'; task.updatedAt = this.time(); task.artifact = boundArtifact([task.artifact, `Job failed: ${(error as Error).message}`].filter(Boolean).join('\n\n')); }
+        else if (task && job.invalidated && task.status === 'running') { task.status = 'paused'; this.data.pausedFrom[task.id] = 'queued'; task.updatedAt = this.time(); }
         state.runtime.error = (error as Error).message; this.refresh(state);
         await this.persistJob('provider_error', 'Provider job error recorded', (error as Error).message, 'The error'); this.emit();
       }).catch((failure: unknown) => { console.error('Provider job error could not be recorded:', failure); });

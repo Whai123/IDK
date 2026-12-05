@@ -78,6 +78,66 @@ test('a provider error whose record cannot be saved is reported and emitted inst
   failing = false;
 });
 
+// Each action stops the running job. If its save fails, the rollback restores the task to 'running', so its job must keep running too.
+for (const [name, action] of [
+  ['a task pause', { type: 'task_action', taskId: 'first', action: 'pause' }],
+  ['a dismissal', { type: 'task_action', taskId: 'first', action: 'dismiss' }],
+  ['a team pause', { type: 'set_config', config: { paused: true } }],
+  ['turning provider runs off', { type: 'set_config', config: { allowProviderRuns: false } }],
+  ['a mission change', { type: 'set_mission', mission: 'Focus on documentation maintainers.' }],
+  ['entering the sample replay', { type: 'set_mode', mode: 'demo' }],
+  ['a sample replay reset', { type: 'reset_demo' }],
+] as const) test(`a failed save of ${name} leaves the job running, so no task is left running without a job`, async (t) => {
+  const signals: Record<string, AbortSignal> = {};
+  const { engine, store, calls } = await fixture(t, {
+    tasks: [task('first', { status: 'queued' }), task('second', { status: 'queued' })],
+    run: async (input) => {
+      signals[input.task.id] = input.signal;
+      await new Promise<void>((resolve) => { if (input.signal.aborted) resolve(); else input.signal.addEventListener('abort', () => resolve(), { once: true }); });
+      return { exitCode: null, stdout: `Partial ${input.task.id}`, stderr: '', interrupted: true, workspacePath: `/retained/${input.task.id}` };
+    },
+  });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => !!signals.first);
+  let failing = true; failingSaves(t, store, () => failing);
+  await assert.rejects(engine.dispatch(action), /No space left on device/);
+  failing = false;
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  const state = engine.getState();
+  assert.equal(signals.first.aborted, false, 'the rolled-back action does not stop the job');
+  assert.deepEqual(state.tasks.map((item) => item.status), ['running', 'queued']);
+  assert.equal(state.runtime.status, 'working'); assert.equal(state.runtime.activeTaskId, 'first');
+  assert.deepEqual(calls.map((input) => input.task.id), ['first'], 'no second job starts beside it');
+  // Once a save succeeds, the action stops the job and its task does not stay running.
+  await engine.dispatch(action);
+  assert.equal(signals.first.aborted, true);
+  if (engine.getState().mode === 'demo') await engine.dispatch({ type: 'set_mode', mode: 'live' });
+  await waitFor(() => engine.getState().tasks[0].artifact.includes('Partial first'));
+  const live = engine.getState();
+  assert.notEqual(live.tasks[0].status, 'running');
+  assert.ok(live.tasks.filter((item) => item.status === 'running').length <= 1);
+});
+
+for (const outcome of ['result', 'error'] as const) test(`a job ${outcome} applied after shutdown has invalidated the job pauses its task instead of leaving it running`, async (t) => {
+  let finish!: () => void; const finished = new Promise<void>((resolve) => { finish = resolve; });
+  const { engine, store, calls } = await fixture(t, { tasks: [task('first', { status: 'queued' })], run: async () => { await finished; if (outcome === 'error') throw new Error('Provider crashed.'); return { exitCode: 0, stdout: 'Draft', stderr: '', workspacePath: '/retained/first' }; } });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => calls.length === 1 && engine.getState().tasks[0].status === 'running');
+  // A slow save holds the lock, so the finished job's result waits behind it and close() invalidates the job before the result is applied.
+  let unblock!: () => void; const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+  const save = store.save.bind(store); store.save = async (value) => { await blocked; return save(value); };
+  t.after(() => { store.save = save; });
+  const emitted = captureEmits(engine);
+  const message = engine.dispatch({ type: 'send_message', text: 'Saved slowly.' });
+  finish(); await new Promise<void>((resolve) => setImmediate(resolve));
+  const closing = engine.close();
+  unblock(); await Promise.all([message, closing]);
+  const interrupted = emitted.find((state) => outcome === 'error' ? state.runtime.error === 'Provider crashed.' : state.activity[0]?.title === 'Interrupted output retained');
+  assert.ok(interrupted, `the ${outcome} was applied after close() invalidated the job`);
+  assert.equal(interrupted.tasks[0].status, 'paused', 'the task is not shown running after its job ended'); assert.equal(interrupted.runtime.activeTaskId, null);
+  const saved = await store.load(); assert.equal(saved.live.tasks[0].status, 'paused'); assert.equal(saved.pausedFrom.first, 'queued');
+});
+
 test('a scheduled inspection rejected by shutdown writes nothing after close', async (t) => {
   let clock = Date.parse(now);
   const { engine, store } = await fixture(t, { now: () => new Date(clock) });

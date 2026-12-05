@@ -234,6 +234,41 @@ test('S2: findings saved by older versions that never ran a job also need an exp
   } finally { await restarted.close(); }
 });
 
+test('S2: paused findings saved by the original version with pausedFrom paused or none also need an explicit start after an answer or resume', async (t) => {
+  const { engine, store, adapters, repo, calls } = await fixture(t);
+  await engine.close();
+  const saved = await store.load();
+  // The original connect_repo overwrote pausedFrom of tasks that were already paused, so switching repositories away and back saved 'paused' there;
+  // resuming or answering such a task then deleted the entry and left it paused. 'ran' already ran a provider job. None is in unstartedTaskIds.
+  const agentResult = { id: 'result', label: 'claude job result', detail: 'Exit code: 0.', kind: 'command' as const, source: 'agent' as const, recordedAt: now };
+  saved.live.tasks = [
+    task('direction', { source: 'repo', status: 'paused', departmentId: 'product', agentId: 'agent-product', requiresDirection: true }),
+    task('plain', { source: 'repo', status: 'paused' }),
+    task('unrecorded', { source: 'repo', status: 'paused' }),
+    task('ran', { source: 'repo', status: 'paused', evidence: [agentResult] }),
+  ];
+  saved.findingTaskIds = { [`${repo}\0product:define-first-outcome`]: 'direction', [`${repo}\0support:document-quickstart`]: 'plain', [`${repo}\0marketing:draft-project-preview`]: 'unrecorded', [`${repo}\0engineering:locate-verification`]: 'ran' };
+  saved.pausedFrom = { direction: 'paused', plain: 'paused', ran: 'paused' };
+  saved.live.decisions = [{ id: 'd-direction', title: 'Direction needed: Define the first outcome', context: 'Saved by the original version.', departmentId: 'product', options: [{ id: 'continue', label: 'Continue with my direction', description: 'Shared with subsequent jobs.' }], recommendationId: null, taskIds: ['direction'], status: 'open', answer: null, source: 'repo', createdAt: now, answeredAt: null }];
+  saved.live.config.allowProviderRuns = true; delete saved.unstartedTaskIds;
+  await store.save(saved);
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  try {
+    const opened = await store.load();
+    assert.deepEqual(opened.unstartedTaskIds?.sort(), ['direction', 'plain', 'unrecorded']);
+    assert.deepEqual(opened.pausedFrom, { direction: 'proposed', plain: 'proposed', unrecorded: 'proposed', ran: 'paused' });
+    await restarted.dispatch({ type: 'resolve_decision', decisionId: 'd-direction', answer: 'Lead with the quick start.' });
+    for (const id of ['plain', 'unrecorded', 'ran']) await restarted.dispatch({ type: 'task_action', taskId: id, action: 'resume' });
+    await waitFor(() => statusOf(restarted, 'ran') === 'review');
+    await restarted.tick(); await new Promise<void>((resolve) => setImmediate(resolve));
+    for (const id of ['direction', 'plain', 'unrecorded']) assert.equal(statusOf(restarted, id), 'proposed', `${id} waits for an explicit Start`);
+    assert.deepEqual(calls.map((call) => call.task.id), ['ran'], 'only the finding that already ran a job continues on its own');
+    await restarted.dispatch({ type: 'task_action', taskId: 'plain', action: 'start' });
+    await waitFor(() => statusOf(restarted, 'plain') === 'review');
+    assert.deepEqual(calls.map((call) => call.task.id), ['ran', 'plain']);
+  } finally { await restarted.close(); }
+});
+
 test('S3: a founder task created while a repository is connected is paused on a switch and cannot be resumed on the other repository', async (t) => {
   const { engine, repo } = await fixture(t);
   const other = await otherRepo(t);

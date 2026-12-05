@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ActionError, validateAction } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { ArtifactError } from '../server/artifacts.ts';
-import { runCommand } from '../server/providers.ts';
+import { runCommand, runProviderTask } from '../server/providers.ts';
+import type { CommandRunner } from '../server/providers.ts';
 import { removeTaskWorktree } from '../server/worktrees.ts';
 import { LIMITS } from '../src/lib/limits.ts';
 import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
@@ -232,4 +233,100 @@ test('a refused or failed worktree removal leaves the task record and history un
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'built' }), (error: unknown) => error instanceof ArtifactError && error.status === 403);
   assert.equal(removals.length, 1);
   assert.deepEqual(engine.getState().tasks, before.tasks); assert.equal(engine.getHistory().entries.length, checkpoints);
+});
+
+type RunResult = Awaited<ReturnType<EngineAdapters['runProviderTask']>>;
+const rereviews = (state: WorkspaceState, id: string) => state.tasks.find((item) => item.id === id)!.evidence.filter((item) => item.label === 'Acceptance needs another review');
+
+test('a follow-up refused before it adopts the prerequisite worktree keeps the prerequisite accepted, with no re-review evidence', async (t) => {
+  // What runProviderTask returns when it refuses before adopting the inherited worktree: no workspacePath, so worktreeChanged is undefined.
+  const refusals: RunResult[] = [
+    { exitCode: null, stdout: '', stderr: '', error: 'Commit or move uncommitted changes first. Provider tasks start from a clean committed repository so their isolated worktree contains your current work.', evidence: [], interrupted: false },
+    { exitCode: null, stdout: '', stderr: '', error: 'Sign in using the native CLI on this server.', evidence: [], interrupted: false },
+    { exitCode: null, stdout: '', stderr: '', error: 'Task interrupted before launch.', evidence: [], interrupted: true },
+    { exitCode: null, stdout: '', stderr: '', error: 'The inherited task worktree does not exist. It may have been removed outside this workspace; no provider was started.', evidence: [], interrupted: false, upstreamMissing: true },
+    { exitCode: null, stdout: '', stderr: '', error: 'The inherited workspace is not a worktree of the connected repository.', evidence: [], interrupted: false },
+  ];
+  const { engine, calls } = await fixture(t, { tasks: [task('build', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: '/retained/build' }), task('docs', { dependsOn: ['build'] })], run: async () => refusals[calls.length - 1] });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  for (const [index, refusal] of refusals.entries()) {
+    // The refused follow-up can be started again at once: its prerequisite is still accepted.
+    await engine.dispatch({ type: 'task_action', taskId: 'docs', action: 'start' });
+    await waitFor(() => calls.length === index + 1 && engine.getState().tasks[1].status === 'failed' && engine.getState().runtime.activeTaskId === null);
+    const state = engine.getState();
+    assert.equal(calls[index].upstreamWorkspacePath, '/retained/build');
+    assert.equal(state.tasks[0].status, 'done', `“${refusal.error}” does not revoke the acceptance`);
+    assert.deepEqual(rereviews(state, 'build'), []);
+    assert.ok(!state.activity.some((item) => item.title === 'Prior acceptance invalidated'));
+  }
+});
+
+test('a follow-up that adopted the prerequisite worktree sends it back to review unless it proves the contents unchanged', async (t) => {
+  // Each follow-up continues in build's worktree. An adopted run reports that worktree as its workspacePath, also when it then fails.
+  const results: Record<string, Omit<RunResult, 'workspacePath'>> = {
+    unproven: { exitCode: 0, stdout: 'Draft', stderr: '' },
+    changed: { exitCode: 0, stdout: 'Draft', stderr: '', worktreeChanged: true },
+    crashed: { exitCode: null, stdout: '', stderr: '', error: 'Task runner failed. Any created worktree was retained for inspection.', worktreeChanged: true },
+    unchanged: { exitCode: 0, stdout: 'Draft', stderr: '', worktreeChanged: false },
+  };
+  const { engine, calls } = await fixture(t, {
+    tasks: [task('build', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: '/retained/build' }), ...Object.keys(results).map((id) => task(id, { dependsOn: ['build'] }))],
+    run: async (input) => ({ ...results[input.task.id], workspacePath: input.upstreamWorkspacePath }),
+  });
+  const build = () => engine.getState().tasks[0];
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  for (const [index, [id, detail]] of ([['unproven', /without a complete unchanged-content proof/], ['changed', /changed this retained worktree/], ['crashed', /changed this retained worktree/]] as const).entries()) {
+    await engine.dispatch({ type: 'task_action', taskId: id, action: 'start' });
+    await waitFor(() => build().status === 'review' && engine.getState().runtime.activeTaskId === null);
+    assert.equal(calls.at(-1)?.upstreamWorkspacePath, '/retained/build');
+    const evidence = rereviews(engine.getState(), 'build');
+    assert.equal(evidence.length, index + 1, `${id} adds one re-review entry`);
+    assert.match(evidence[index].detail, detail); assert.equal(evidence[index].source, 'observed'); assert.equal(evidence[index].kind, 'diff');
+    // Re-accepting lets the next follow-up start.
+    await engine.dispatch({ type: 'task_action', taskId: 'build', action: 'accept' });
+  }
+  assert.equal(engine.getState().activity.filter((item) => item.title === 'Prior acceptance invalidated').length, 3);
+  await engine.dispatch({ type: 'task_action', taskId: 'unchanged', action: 'start' });
+  await waitFor(() => engine.getState().tasks.find((item) => item.id === 'unchanged')!.status === 'review');
+  assert.equal(build().status, 'done', 'a run that proves the worktree unchanged keeps the acceptance');
+  assert.equal(rereviews(engine.getState(), 'build').length, 3);
+});
+
+// Answers the provider CLI's version and auth checks, forwards other commands to the real runner, and calls `execute` in place of a model CLI.
+function stubProviders(signedIn: () => boolean, execute: CommandRunner): CommandRunner {
+  return async (command, args, options) => {
+    if (command !== 'claude' && command !== 'codex') return runCommand(command, args, options);
+    if (args[0] === '--version') return { exitCode: 0, stdout: 'fixture-cli 1.0', stderr: '' };
+    if (args[0] === 'auth') return { exitCode: 0, stdout: JSON.stringify({ loggedIn: signedIn() }), stderr: '' };
+    if (args[0] === 'login') return { exitCode: 0, stdout: '', stderr: signedIn() ? 'Logged in using ChatGPT' : 'Not logged in' };
+    return execute(command, args, options);
+  };
+}
+
+test('with the real provider runner, pre-launch refusals keep the prerequisite accepted and an adopted run that edits its worktree reopens it', async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'startup-team-task-'))), worktree = join(base, 'workspace'); t.after(() => rm(base, { recursive: true, force: true }));
+  const { engine, adapters, repo } = await fixture(t, { tasks: [task('build', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: worktree }), task('docs', { dependsOn: ['build'] })] });
+  const vcs = async (args: string[]) => { const result = await runCommand('git', args, { cwd: repo, timeoutMs: 5000 }); assert.equal(result.exitCode, 0, result.stderr); };
+  await vcs(['init', '-q']); await writeFile(join(repo, 'README.md'), '# Fixture\n'); await vcs(['add', 'README.md']);
+  await vcs(['-c', 'user.name=Worktree Fixture', '-c', 'user.email=worktree@example.test', 'commit', '-qm', 'Fixture']);
+  await vcs(['worktree', 'add', '--detach', worktree, 'HEAD']);
+  let signedIn = true, runs = 0, executions = 0;
+  adapters.runProviderTask = (input) => { runs++; return runProviderTask({ ...input, commandRunner: stubProviders(() => signedIn, async (_command, _args, options) => { executions++; await writeFile(join(options!.cwd!, 'NOTES.md'), 'Follow-up notes\n'); return { exitCode: 0, stdout: '', stderr: '' }; }) }); };
+  const find = (id: string) => engine.getState().tasks.find((item) => item.id === id)!;
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  const attempt = async (status: string) => { const before = runs; await engine.dispatch({ type: 'task_action', taskId: 'docs', action: 'start' }); await waitFor(() => runs === before + 1 && find('docs').status === status && engine.getState().runtime.activeTaskId === null); };
+  // An uncommitted file in the connected checkout, then a signed-out CLI: both are refused before the inherited worktree is adopted.
+  await writeFile(join(repo, 'scratch.txt'), 'Uncommitted\n');
+  await attempt('failed');
+  assert.match(find('docs').artifact, /Commit or move uncommitted changes first/);
+  await rm(join(repo, 'scratch.txt')); signedIn = false;
+  await attempt('failed');
+  assert.match(find('docs').artifact, /Sign in using the native CLI/);
+  assert.equal(executions, 0); assert.equal(find('build').status, 'done'); assert.deepEqual(rereviews(engine.getState(), 'build'), []);
+  // Signed in again, the follow-up runs in the inherited worktree and adds a file there.
+  signedIn = true;
+  await attempt('review');
+  assert.equal(executions, 1); assert.equal(find('docs').workspacePath, worktree);
+  assert.equal(find('build').status, 'review');
+  const evidence = rereviews(engine.getState(), 'build'); assert.equal(evidence.length, 1); assert.match(evidence[0].detail, /changed this retained worktree/);
 });
