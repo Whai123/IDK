@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -103,7 +103,9 @@ test('a repeated Ctrl+C reports that shutdown is in progress instead of exiting 
 
 // A native provider CLI stand-in, installed as both `claude` and `codex`, so no real CLI or model can run. It reports a signed-in account. Its run
 // ignores SIGTERM, starts a group member that ignores SIGTERM too, records both pids and keeps working, as a CLI and a command it started may.
+// With STUB_HUNG_PIDS set, its account status check instead appends its pid to that file and hangs, as one waiting on the network or a keychain may.
 const STUB_CLI = `#!/bin/sh
+if [ -n "$STUB_HUNG_PIDS" ] && { [ "$1" = login ] || [ "$1" = auth ]; }; then echo $$ >> "$STUB_HUNG_PIDS"; exec sleep 30; fi
 case "$1" in
   --version) echo "stub-cli 1.0"; exit 0;;
   login) echo "Logged in using a stub account" >&2; exit 0;;
@@ -115,12 +117,13 @@ case "$1" in
 esac
 exit 1
 `;
-async function stubProviders(directory: string) {
-  const bin = join(directory, 'bin'), pids = join(directory, 'stub.pids');
+async function stubProviders(directory: string, { hangStatus = false } = {}) {
+  const bin = join(directory, 'bin'), pids = join(directory, 'stub.pids'), hungPids = join(directory, 'hung.pids');
   await mkdir(bin);
   for (const name of ['claude', 'codex']) await writeFile(join(bin, name), STUB_CLI, { mode: 0o755 });
   const running = async () => { const [cli, member] = (await readFile(pids, 'utf8').catch(() => '')).trim().split(' ').map(Number); return cli && member ? { cli, member } : null; };
-  return { env: { PATH: [bin, process.env.PATH].join(delimiter), STUB_PIDS: pids }, running };
+  const hung = async () => (await readFile(hungPids, 'utf8').catch(() => '')).split('\n').filter(Boolean).map(Number);
+  return { env: { PATH: [bin, process.env.PATH].join(delimiter), STUB_PIDS: pids, ...(hangStatus ? { STUB_HUNG_PIDS: hungPids } : {}) }, running, hung };
 }
 // The processes still running shortly after the parent exited. A killed orphan can stay a zombie when no init reaps it. This polls well within
 // runCommand's 1 s SIGKILL escalation, which an exited process can no longer fire.
@@ -149,15 +152,24 @@ function spawnGroup(args: string[], cwd: string, env: NodeJS.ProcessEnv) {
   const stop = async () => { if (!exit) { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* Already gone. */ } await exited; } };
   return { signal: (name: NodeJS.Signals) => process.kill(-child.pid!, name), output: () => output, exit: () => exit, exited, stop };
 }
-interface StubRun { group?: ReturnType<typeof spawnGroup>; stubs?: { cli: number; member: number } | null; stubsStopped?: boolean }
+interface StubRun { group?: ReturnType<typeof spawnGroup>; stubs?: { cli: number; member: number } | null; stubsStopped?: boolean; hung?: () => Promise<number[]> }
 // After a test whose stub CLI may have started: stops the process group the test started, then the stub's group (its id is the CLI's pid) unless
-// the test saw both stub processes stopped, then removes the directory, which also holds the provider worktrees through TMPDIR.
+// the test saw both stub processes stopped, and the group of each hung status check, then removes the directory, which also holds the provider
+// worktrees through TMPDIR.
 function cleanup(t: TestContext, directory: string, run: StubRun): void {
   t.after(async () => {
     await run.group?.stop();
     if (run.stubs && !run.stubsStopped) { try { process.kill(-run.stubs.cli, 'SIGKILL'); } catch { /* Already gone. */ } }
+    for (const pid of await run.hung?.() ?? []) { try { process.kill(-pid, 'SIGKILL'); } catch { /* Already gone. */ } }
     await rm(directory, { recursive: true, force: true });
   });
+}
+// `npm run pilot` with these arguments as node arguments. The pilot runs in the founder's checkout, here a fixture repository; tsx and the script
+// still come from this project.
+function pilotArgs(...extra: string[]): string[] {
+  const [command, ...args] = scripts.pilot.split(' ');
+  assert.equal(command, 'node', 'npm run pilot runs the pilot directly with node');
+  return [...args.map((argument) => argument === 'tsx' ? import.meta.resolve('tsx') : argument.endsWith('.ts') ? join(root, argument) : argument), ...extra];
 }
 
 test('a shutdown save that fails ends the server with exit code 1 only after the provider job and its SIGTERM-ignoring group are stopped', async (t) => {
@@ -191,11 +203,7 @@ test('a repeated Ctrl+C lets the local pilot stop its provider job and record it
   const stub = await stubProviders(directory);
   await mkdir(codexHome);
   await committedRepository(repo, { '.gitignore': '.startup-os/\n', 'README.md': 'A fixture for a local pilot stopped by a signal.\n' });
-  const [command, ...args] = scripts.pilot.split(' ');
-  assert.equal(command, 'node', 'npm run pilot runs the pilot directly with node');
-  // The pilot runs in the founder's checkout, here the fixture repository; tsx and the script still come from this project.
-  const pilotArgs = [...args.map((argument) => argument === 'tsx' ? import.meta.resolve('tsx') : argument.endsWith('.ts') ? join(root, argument) : argument), '--run'];
-  const pilot = run.group = spawnGroup(pilotArgs, repo, { ...stub.env, TMPDIR: directory, CODEX_HOME: codexHome });
+  const pilot = run.group = spawnGroup(pilotArgs('--run'), repo, { ...stub.env, TMPDIR: directory, CODEX_HOME: codexHome });
   await until(async () => !!(run.stubs = await stub.running()) || !!pilot.exit(), () => `the Engineering job to start\n${pilot.output()}`);
   assert.ok(run.stubs, 'the provider CLI stand-in started');
   const stateDirectory = /Isolated saved state: (.+)/.exec(pilot.output())?.[1];
@@ -216,3 +224,30 @@ test('a repeated Ctrl+C lets the local pilot stop its provider job and record it
   const result = JSON.parse(await readFile(join(stateDirectory, 'pilot-result.json'), 'utf8')) as { outcome: string };
   assert.equal(result.outcome, 'interrupted');
 });
+
+// Until a run has passed readiness, the pilot has created no state and cannot have started a provider job, and its readiness checks do not stop on
+// Ctrl+C. A repeated Ctrl+C therefore ends it at once, by the signal, rather than leaving it to wait out a status check that hangs (8 s here).
+for (const mode of [[], ['--run']]) {
+  test(`a repeated Ctrl+C during the readiness checks of npm run pilot${mode.length ? ' -- --run' : ''} ends the pilot at once`, async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), 'startup-pilot-readiness-')), repo = join(directory, 'repo'), codexHome = join(directory, 'codex-home'), run: StubRun = {};
+    cleanup(t, directory, run);
+    const stub = await stubProviders(directory, { hangStatus: true });
+    run.hung = stub.hung;
+    await mkdir(codexHome);
+    await committedRepository(repo, { '.gitignore': '.startup-os/\n', 'README.md': 'A fixture for a local pilot stopped during readiness.\n' });
+    const pilot = run.group = spawnGroup(pilotArgs(...mode), repo, { ...stub.env, TMPDIR: directory, CODEX_HOME: codexHome });
+    await until(async () => (await stub.hung()).length === 2 || !!pilot.exit(), () => `both account status checks to start\n${pilot.output()}`);
+    assert.equal(pilot.exit(), null, pilot.output());
+    pilot.signal('SIGINT');
+    await new Promise<void>((resolveWait) => setTimeout(resolveWait, 300));
+    const pressed = Date.now();
+    // In the same tick as the check, so the pilot cannot have been reaped in between and its group still exists.
+    if (!pilot.exit()) pilot.signal('SIGINT');
+    await until(() => !!pilot.exit(), () => `the pilot to exit\n${pilot.output()}`);
+    const elapsed = Date.now() - pressed;
+    assert.ok(elapsed < 4000, `the pilot ended ${elapsed} ms after the second Ctrl+C, not at once\n${pilot.output()}`);
+    assert.deepEqual(pilot.exit(), { code: null, signal: 'SIGINT' }, pilot.output());
+    assert.doesNotMatch(pilot.output(), /already stopping|BLOCKED|Isolated saved state/);
+    assert.equal(await access(join(repo, '.startup-os')).then(() => true, () => false), false, 'the pilot created no state');
+  });
+}

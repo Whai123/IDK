@@ -1,6 +1,6 @@
 import { constants } from 'node:fs';
 import { access, mkdir, mkdtemp, realpath, stat, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { constants as osConstants, homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -37,6 +37,8 @@ interface PilotOptions {
   serveUi?: boolean;
   keepUiOpen?: boolean;
   timeoutMs?: number;
+  /** Called once a run has passed readiness and starts setting up its mission. From then on, a stopped pilot saves a result before it exits. */
+  onSetup?: () => void;
 }
 export type PilotResult = { kind: 'readiness'; readiness: PilotReadiness } | {
   kind: 'mission'; outcome: PilotOutcome; stateDirectory: string; engineeringTaskId: string;
@@ -117,6 +119,7 @@ export async function launchLocalPilot(options: PilotOptions): Promise<PilotResu
   if (!options.run) { log(readiness.ready ? 'Ready to attempt. Run npm run pilot -- --run to explicitly start this mission using your Codex quota.' : 'Resolve the blocked checks before attempting the mission.'); return { kind: 'readiness', readiness }; }
   if (!readiness.ready) throw new Error('Pilot readiness failed. No model was invoked.');
   if (options.signal?.aborted) throw new Error('Pilot cancelled before setup. No model was invoked.');
+  options.onSetup?.();
   const parentDirectory = join(readiness.repoPath, '.startup-os', 'local-pilot');
   await mkdir(parentDirectory, { recursive: true, mode: 0o700 });
   const stateDirectory = await mkdtemp(join(parentDirectory, 'run-'));
@@ -226,14 +229,24 @@ async function main(): Promise<void> {
   const args = parsePilotArgs(process.argv.slice(2));
   if (args.help) { console.log('npm run pilot: non-billable readiness checks only.\nnpm run pilot -- --run: one real Codex Engineering → Codex QA mission, using your account quota.\nSee docs/LOCAL_PILOT.md.'); return; }
   const controller = new AbortController();
-  const stop = () => { if (controller.signal.aborted) console.log('The pilot is already stopping; waiting for the provider job to stop and the result to be saved.'); else controller.abort(); };
   // As in server/index.ts: SIGHUP comes from a closed terminal or a dropped SSH session, and the listeners stay installed until the pilot has closed.
-  // A repeated signal (a second Ctrl+C) would otherwise get the default action and exit before the provider job and its process group were stopped
-  // and pilot-result.json was written.
+  // Once a run is setting up its mission, a repeated signal (a second Ctrl+C) would otherwise get the default action and exit before the provider job
+  // and its process group were stopped and pilot-result.json was written. Before that, nothing billable has started, no state exists and the
+  // readiness checks do not stop on the signal, so a repeated signal takes the default action and ends the pilot at once.
   const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  let settingUp = false;
+  const stop = (signal: NodeJS.Signals) => {
+    if (!controller.signal.aborted) controller.abort();
+    else if (settingUp) console.log('The pilot is already stopping; it exits once any provider job has stopped and the result is saved.');
+    else {
+      for (const name of signals) process.removeListener(name, stop);
+      // Windows cannot raise SIGHUP this way.
+      try { process.kill(process.pid, signal); } catch { process.exit(128 + osConstants.signals[signal]); }
+    }
+  };
   for (const signal of signals) process.on(signal, stop);
   try {
-    const result = await launchLocalPilot({ run: args.run, repoPath: process.cwd(), signal: controller.signal, serveUi: true, keepUiOpen: true });
+    const result = await launchLocalPilot({ run: args.run, repoPath: process.cwd(), signal: controller.signal, serveUi: true, keepUiOpen: true, onSetup: () => { settingUp = true; } });
     if (result.kind === 'readiness') { if (!result.readiness.ready) process.exitCode = 1; return; }
     if (result.outcome !== 'ready_for_review') process.exitCode = 1;
     if (!controller.signal.aborted) {
