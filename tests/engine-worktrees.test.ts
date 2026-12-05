@@ -242,14 +242,16 @@ test('with the real provider runner, a symlink present at restart and removed la
   await rename(worktree, `${worktree}-moved`); await symlink(founder, worktree);
   const launched: string[] = [];
   const restarted = await WorkspaceEngine.open(store, { ...adapters, runProviderTask: (input) => runProviderTask({ ...input, commandRunner: stubProviders(() => true, async (_command, _args, options) => { launched.push(options!.cwd!); await writeFile(join(options!.cwd!, 'qa.txt'), 'QA notes\n'); return { exitCode: 0, stdout: '', stderr: '' }; }) }) }, { scheduler: false });
-  t.after(() => restarted.close());
-  assert.equal(restarted.getState().tasks[0].workspacePath, worktree, 'the restart keeps the recorded worktree');
-  await rm(worktree);
-  await restarted.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await restarted.dispatch({ type: 'task_action', taskId: 'verify', action: 'start' });
-  await waitFor(() => restarted.getState().tasks[1].status === 'failed' && restarted.getState().runtime.activeTaskId === null);
-  assert.deepEqual(launched, [], 'no provider CLI started'); assert.equal(await access(join(founder, 'qa.txt')).then(() => true, () => false), false);
-  assert.match(restarted.getState().tasks[1].artifact, /inherited task worktree does not exist/);
-  assert.equal(await access(join(founder, 'precious.txt')).then(() => true, () => false), true);
+  // Closed here rather than in a later hook, which would run after the fixture removed its directory and save it again.
+  try {
+    assert.equal(restarted.getState().tasks[0].workspacePath, worktree, 'the restart keeps the recorded worktree');
+    await rm(worktree);
+    await restarted.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await restarted.dispatch({ type: 'task_action', taskId: 'verify', action: 'start' });
+    await waitFor(() => restarted.getState().tasks[1].status === 'failed' && restarted.getState().runtime.activeTaskId === null);
+    assert.deepEqual(launched, [], 'no provider CLI started'); assert.equal(await access(join(founder, 'qa.txt')).then(() => true, () => false), false);
+    assert.match(restarted.getState().tasks[1].artifact, /inherited task worktree does not exist/);
+    assert.equal(await access(join(founder, 'precious.txt')).then(() => true, () => false), true);
+  } finally { await restarted.close(); }
 });
 
 test('a provider run’s worktree registration is recorded with its worktree and required by inherited runs and removal', async (t) => {

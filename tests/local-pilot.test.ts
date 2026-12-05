@@ -45,8 +45,12 @@ async function fixture(t: TestContext, run?: EngineAdapters['runProviderTask'], 
     throw new Error('Unexpected native command in launcher test: ' + command + ' ' + args.join(' '));
   };
   const options = { repoPath, codexHome, temporaryDirectory: directory, adapters, runner, log: (_line: string) => {}, serveUi: false, keepUiOpen: false, timeoutMs: 10_000 };
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  return { directory, repoPath, adapters, calls, commandCalls, options };
+  // Hooks run in the order they are added, so a pilot closed by a later hook would save into a directory already removed and recreate it.
+  // Pilots registered with track() close first.
+  const closers: (() => Promise<void>)[] = [];
+  const track = (close: () => Promise<void>) => { closers.push(close); };
+  t.after(async () => { for (const close of closers.reverse()) await close(); await rm(directory, { recursive: true, force: true }); });
+  return { directory, repoPath, adapters, calls, commandCalls, options, track };
 }
 
 test('local pilot defaults to prerequisite checks and requires an explicit run flag', async t => {
@@ -66,7 +70,7 @@ test('local pilot delivers only its Engineering and dependent QA jobs and leaves
   const result = await launchLocalPilot({ ...f.options, run: true });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(f.calls.length, 2);
   assert.ok(f.calls.every(call => call.provider === 'codex'));
   assert.match(f.calls[1].agent.role, /quality|\bqa\b|test/i);
@@ -93,7 +97,7 @@ test('a repository whose path and Git directory end in whitespace passes readine
   const result = await launchLocalPilot({ ...f.options, run: true });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(result.state.company.repoPath, checked.readiness.repoPath);
   assert.equal(f.calls[0].repoPath, checked.readiness.repoPath);
 });
@@ -111,7 +115,7 @@ test('a failed Engineering job retains partial output, disables runs, and never 
   const result = await launchLocalPilot({ ...f.options, run: true });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(f.calls.length, 1);
   const engineering = result.state.tasks.find(task => task.id === result.engineeringTaskId)!;
   assert.equal(engineering.status, 'failed');
@@ -125,7 +129,7 @@ test('a founder direction request stops the pilot without selecting an answer or
   const result = await launchLocalPilot({ ...f.options, run: true });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(f.calls.length, 1);
   const engineering = result.state.tasks.find(task => task.id === result.engineeringTaskId)!;
   assert.equal(engineering.status, 'waiting');
@@ -149,7 +153,7 @@ test('cancellation while the task is queued prevents the native job from startin
   } });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(result.outcome, 'interrupted');
   assert.equal(f.calls.length, 0);
   assert.equal(result.state.config.allowProviderRuns, false);
@@ -174,7 +178,7 @@ test('cancellation interrupts a running job and preserves partial output without
   const result = await launchLocalPilot({ ...f.options, run: true, signal: controller.signal });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(result.outcome, 'interrupted');
   assert.equal(workerInterrupted, true);
   assert.equal(f.calls.length, 1);
@@ -191,7 +195,7 @@ test('the evidence viewer escapes output, rejects foreign hosts and refuses foun
   const result = await launchLocalPilot({ ...f.options, run: true, serveUi: true, keepUiOpen: true });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.ok(result.url);
   const page = await fetch(result.url!);
   assert.equal(page.status, 200);
@@ -228,7 +232,7 @@ test('a failed independent QA job cannot be reported as ready for founder review
   const result = await launchLocalPilot({ ...f.options, run: true });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(result.outcome, 'failed');
   assert.equal(f.calls.length, 2);
   assert.equal(result.state.tasks.find(task => task.id === result.engineeringTaskId)?.status, 'review');
@@ -249,7 +253,7 @@ test('the trial deadline interrupts a running worker and disables further execut
   const result = await launchLocalPilot({ ...f.options, run: true, timeoutMs: 300 });
   assert.equal(result.kind, 'mission');
   if (result.kind !== 'mission') return;
-  t.after(result.close);
+  f.track(result.close);
   assert.equal(result.outcome, 'timed_out');
   assert.equal(workerInterrupted, true);
   assert.equal(f.calls.length, 1);
