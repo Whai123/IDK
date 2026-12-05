@@ -49,6 +49,8 @@ The Engineering role implements a Settings action that refreshes native provider
 
 The launcher stops the mission when both outputs await review, either role needs founder direction, a job fails, or the trial reaches its 25-minute limit. Each native job has a 10-minute bound. Native execution is disabled after the attempt, and neither output is accepted. The viewer stays open until you press Ctrl+C. Ctrl+C during a job interrupts native execution and retains the available work and evidence.
 
+Ctrl+C during the readiness checks, with or without `--run`, does not interrupt them: they finish and print their report, and then the pilot ends. A `--run` stops there, before it sets up its mission: no model runs and no state is created. Press Ctrl+C again to exit at once instead of waiting for the checks. Once a `--run` has passed readiness and started setting up its mission, a second Ctrl+C does not exit. The pilot prints `The pilot is already stopping; it exits once any provider job has stopped and the result is saved.`, and exits only after the provider job and its process group have stopped and `pilot-result.json` is written.
+
 ## Review what actually happened
 
 The viewer shows recorded task status, provider output, check evidence, open direction requests, and retained worktree paths. `pilot-result.json` in the printed state directory contains the outcome and paths. A `ready_for_review` outcome means both provider outputs are ready to inspect; it is not a claim that QA passed. Read the actual recorded commands, exit codes, limitations, and diff before deciding whether the change is useful.
