@@ -19,7 +19,7 @@ npm ci
 npm run dev
 ```
 
-Vite serves the interface on port 5173 and proxies the local API on port 4174. The launcher stops both processes together. For a production build:
+Vite serves the interface on `127.0.0.1:5173` and proxies the local API on port 4174. The launcher stops both processes together. To reach the development server from another device or from outside a container, set `STARTUP_DEV_HOST` (for example `0.0.0.0`). Do this only on a network you trust: anyone who can reach the development server can change the workspace and start provider jobs. For a production build:
 
 ```sh
 npm run build

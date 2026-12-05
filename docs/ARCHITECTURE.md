@@ -577,7 +577,7 @@ These are pure functions over `WorkspaceState`:
 | Boundary | Mechanism | Where |
 |---|---|---|
 | Network exposure | The API listens on `127.0.0.1` only. A Host allow-list blocks DNS rebinding. POST needs a matching `Origin` (when present) and no `sec-fetch-site: cross-site`. `/api/actions` is the single mutation route. **There is no authentication**; a local POST without `Origin` (curl) is accepted. | `server/index.ts` |
-| Dev server | Vite binds `0.0.0.0:5173`. Its proxy always rewrites `Host`, and rewrites `Origin` only for same-origin (Vite-served) requests, so those pass the API checks; cross-origin browser requests are still refused. Requests without an `Origin` also pass, so the LAN exposure of `npm run dev` is bounded only by Vite's own host checks. | `vite.config.ts` |
+| Dev server | Vite binds `127.0.0.1:5173` unless `STARTUP_DEV_HOST` opts into another address (`devServerHost()`), and then it logs a warning. Its proxy always rewrites `Host`, and rewrites `Origin` only for same-origin (Vite-served) requests, so those pass the API checks; cross-origin browser requests are still refused. Requests without an `Origin` also pass, so with `STARTUP_DEV_HOST` set, anyone who can reach the development server can control the workspace. | `vite.config.ts` |
 | Request limits | JSON only, ≤ 256 KiB, no content encoding. `requestTimeout` 30 s, `headersTimeout` 10 s. | `server/index.ts` |
 | App shell | `APP_CSP` header plus a meta CSP in `index.html` (`script-src 'self'`). Both apply. All markup is escaped. | `server/index.ts`, `index.html`, `esc()` |
 | HTML preview | `PREVIEW_CSP` with `sandbox allow-scripts` and `connect-src 'none'`; iframe `sandbox="allow-scripts"` without `allow-same-origin`; `no-store`, `nosniff`, `no-referrer`. | `server/index.ts`, `src/main.ts` |
@@ -596,13 +596,14 @@ These are pure functions over `WorkspaceState`:
 
 | Variable | Default | Used by |
 |---|---|---|
+| `STARTUP_DEV_HOST` | `127.0.0.1` | Development server listen address (`vite.config.ts`). Any other value exposes the workspace to whoever can reach it; a warning is logged |
 | `STARTUP_PORT` | `4174` | API listen port (`server/index.ts`, validated as 1–65535) and the Vite proxy target (`vite.config.ts`) |
 | `STARTUP_STATE_DIR` | `.startup-workspace`, relative to the **cwd** | `WorkspaceStore` directory. Playwright sets it to `tmpdir()/founder-workspace-playwright-<pid>`. |
 | `CHROMIUM_PATH` | `/usr/bin/chromium` | Playwright browser executable |
 | `CODEX_HOME` | `~/.codex` | Pilot readiness "Writable Codex storage" check |
 | `TMPDIR` | OS default | Location of provider worktrees (`os.tmpdir()`) |
 
-Ports: the API runs on `127.0.0.1:4174`. Vite runs on `0.0.0.0:5173` with `strictPort`. The pilot viewer runs on `127.0.0.1` at a random port.
+Ports: the API runs on `127.0.0.1:4174`. Vite runs on `127.0.0.1:5173` (or `STARTUP_DEV_HOST`) with `strictPort`. The pilot viewer runs on `127.0.0.1` at a random port.
 
 | Script | Command | Notes |
 |---|---|---|
