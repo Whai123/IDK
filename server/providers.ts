@@ -40,8 +40,24 @@ export interface CommandResult {
 export type CommandRunner = (command: string, args: string[], options?: CommandInput) => Promise<CommandResult>;
 
 /**
+ * On Windows, spawn (libuv's search_path, like cmd.exe) looks for <name>.com and <name>.exe in the child's cwd, which is the inspected repository or
+ * a task worktree, before it searches PATH, unless NoDefaultCurrentDirectoryInExePath is set in the spawning process's own environment. A git.exe,
+ * codex.exe or claude.exe that a repository commits or an agent writes there would otherwise run. Sets that variable in env on win32 only.
+ */
+export function disableCwdExecutableSearch(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  if (platform !== 'win32') return env;
+  // Windows names are case-insensitive; keep one spelling so a copied environment cannot pass an empty duplicate that would win.
+  for (const key of Object.keys(env).filter(name => name.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH' && name !== 'NoDefaultCurrentDirectoryInExePath')) delete env[key];
+  env.NoDefaultCurrentDirectoryInExePath = '1';
+  return env;
+}
+// Every spawn goes through this module (runCommand), so set it in the server's or pilot's own environment, which libuv reads, before any spawn.
+disableCwdExecutableSearch(process.env);
+
+/**
  * The child's environment with only absolute, non-empty PATH entries. Spawn searches PATH after changing into cwd, which is the inspected repository
  * or a task worktree, so a relative entry (such as node_modules/.bin) or an empty one (the cwd itself) would run a git or CLI that the repository supplies.
+ * On Windows it also carries NoDefaultCurrentDirectoryInExePath, even when the caller's env lacks it, so the child's own bare-name spawns skip its cwd too.
  */
 function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const result = { ...env };
@@ -50,7 +66,7 @@ function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
     // An empty PATH would mean the cwd again; without one, the system's default search path applies.
     if (entries.length) result[key] = entries.join(delimiter); else delete result[key];
   }
-  return result;
+  return disableCwdExecutableSearch(result);
 }
 
 // How long a command whose process has exited still waits for output, in case something it left behind holds its pipes open.

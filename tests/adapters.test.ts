@@ -6,7 +6,7 @@ import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
-import { checkProviders, registeredGitDir, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
+import { checkProviders, disableCwdExecutableSearch, registeredGitDir, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
 import type { CommandRunner, ProviderTaskInput, ProviderTaskResult } from '../server/providers.ts';
 import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
 
@@ -1027,5 +1027,33 @@ test('relative and empty PATH entries never run a git that the inspected reposit
   } finally {
     process.env.PATH = previous;
     await cleanup(path); await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('only on Windows, the cwd executable search is disabled in an environment, with one spelling of the variable', () => {
+  const windows: NodeJS.ProcessEnv = { PATH: '/usr/bin', nodefaultcurrentdirectoryinexepath: '' };
+  assert.equal(disableCwdExecutableSearch(windows, 'win32'), windows);
+  assert.deepEqual(windows, { PATH: '/usr/bin', NoDefaultCurrentDirectoryInExePath: '1' });
+  for (const platform of ['linux', 'darwin'] as const) {
+    const other: NodeJS.ProcessEnv = { PATH: '/usr/bin' };
+    assert.deepEqual(disableCwdExecutableSearch(other, platform), { PATH: '/usr/bin' }, platform);
+  }
+});
+
+// On Windows, libuv looks for <name>.com and <name>.exe in the child's cwd (the inspected repository or a task worktree) before it searches PATH,
+// unless NoDefaultCurrentDirectoryInExePath is set in the spawning process. A git.exe, codex.exe or claude.exe that a repository commits or an
+// agent writes there would then run as the server user. This host is not Windows, so a child reports win32 before it imports providers.ts.
+// The variable is removed from its environment: some hosts, this test's container among them, set it already.
+test('importing the providers module on Windows stops spawn from running executables found in the child’s cwd', async () => {
+  const { NoDefaultCurrentDirectoryInExePath: _ambient, NODE_TEST_CONTEXT: _context, ...environment } = process.env;
+  const probe = `Object.defineProperty(process, 'platform', { value: process.argv[1] });
+    const { runCommand } = await import(${JSON.stringify(new URL('../server/providers.ts', import.meta.url).href)});
+    const print = ['-e', 'process.stdout.write(process.env.NoDefaultCurrentDirectoryInExePath ?? "(unset)")'];
+    const child = await runCommand(process.execPath, print, { env: { PATH: process.env.PATH } });
+    process.stdout.write(\`\${process.env.NoDefaultCurrentDirectoryInExePath ?? '(unset)'}|\${child.stdout}\`);`;
+  for (const [platform, expected] of [['win32', '1|1'], ['linux', '(unset)|(unset)']]) {
+    const result = await runCommand(process.execPath, ['--import', import.meta.resolve('tsx'), '--input-type=module', '-e', probe, platform], { env: environment, timeoutMs: 30_000 });
+    // The server's own environment is set, which libuv reads; a child gets it too, even from an environment the caller passed, for its own spawns.
+    assert.equal(result.stdout, expected, `${platform}: ${result.stderr}`);
   }
 });
