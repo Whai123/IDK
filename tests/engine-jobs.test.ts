@@ -240,6 +240,24 @@ test('closing the workspace kills a provider’s group members that ignore SIGTE
   assert.ok(!state || state.startsWith('Z'), `the helper is still running: ${state}`);
 });
 
+test('a shutdown save that fails still stops the provider job and kills its SIGTERM-ignoring group members before close() rejects', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  const directory = await mkdtemp(join(tmpdir(), 'startup-engine-kill-')), pidFile = join(directory, 'helper.pid');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const { engine, store } = await fixture(t, { tasks: [task('first', { status: 'queued' })], run: (input) => runCommand('sh', ['-c', '(trap "" TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo "$!" > "$1"; sleep 30', 'sh', pidFile], { signal: input.signal, timeoutMs: 10_000 }) });
+  let failing = false; failingSaves(t, store, () => failing);
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  let helper = 0; const deadline = Date.now() + 5000;
+  while (!(helper = Number(await readFile(pidFile, 'utf8').catch(() => '')))) { if (Date.now() >= deadline) throw new Error('The helper did not start.'); await new Promise((resolve) => setTimeout(resolve, 20)); }
+  // The disk fills up while the job runs, so close()'s own save fails.
+  failing = true;
+  await assert.rejects(engine.close(), /No space left on device/);
+  // As in the test above, well within the 1 s escalation: a server whose close() rejects exits at once, before that timer could fire.
+  let state = ''; const killedBy = Date.now() + 300;
+  do { state = (await runCommand('ps', ['-o', 'stat=', '-p', String(helper)], { timeoutMs: 5000 })).stdout.trim(); } while (state && !state.startsWith('Z') && Date.now() < killedBy);
+  assert.ok(!state || state.startsWith('Z'), `the helper is still running: ${state}`);
+});
+
 test('a clean stop without a running job records no checkpoint, so plain restarts keep the real history', async (t) => {
   const { engine, store, adapters } = await fixture(t);
   await engine.dispatch({ type: 'send_message', text: 'A real founder direction.' });

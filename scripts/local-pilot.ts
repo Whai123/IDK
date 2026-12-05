@@ -226,16 +226,21 @@ async function main(): Promise<void> {
   const args = parsePilotArgs(process.argv.slice(2));
   if (args.help) { console.log('npm run pilot: non-billable readiness checks only.\nnpm run pilot -- --run: one real Codex Engineering → Codex QA mission, using your account quota.\nSee docs/LOCAL_PILOT.md.'); return; }
   const controller = new AbortController();
-  const stop = () => controller.abort();
-  process.once('SIGINT', stop); process.once('SIGTERM', stop);
-  const result = await launchLocalPilot({ run: args.run, repoPath: process.cwd(), signal: controller.signal, serveUi: true, keepUiOpen: true });
-  if (result.kind === 'readiness') { process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop); if (!result.readiness.ready) process.exitCode = 1; return; }
-  if (result.outcome !== 'ready_for_review') process.exitCode = 1;
-  if (!controller.signal.aborted) {
-    console.log('The read-only viewer remains open. Press Ctrl+C when finished reviewing.');
-    await new Promise<void>((done) => { if (controller.signal.aborted) done(); else controller.signal.addEventListener('abort', () => done(), { once: true }); });
-  }
-  await result.close();
-  process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
+  const stop = () => { if (controller.signal.aborted) console.log('The pilot is already stopping; waiting for the provider job to stop and the result to be saved.'); else controller.abort(); };
+  // As in server/index.ts: SIGHUP comes from a closed terminal or a dropped SSH session, and the listeners stay installed until the pilot has closed.
+  // A repeated signal (a second Ctrl+C) would otherwise get the default action and exit before the provider job and its process group were stopped
+  // and pilot-result.json was written.
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+  for (const signal of signals) process.on(signal, stop);
+  try {
+    const result = await launchLocalPilot({ run: args.run, repoPath: process.cwd(), signal: controller.signal, serveUi: true, keepUiOpen: true });
+    if (result.kind === 'readiness') { if (!result.readiness.ready) process.exitCode = 1; return; }
+    if (result.outcome !== 'ready_for_review') process.exitCode = 1;
+    if (!controller.signal.aborted) {
+      console.log('The read-only viewer remains open. Press Ctrl+C when finished reviewing.');
+      await new Promise<void>((done) => { if (controller.signal.aborted) done(); else controller.signal.addEventListener('abort', () => done(), { once: true }); });
+    }
+    await result.close();
+  } finally { for (const signal of signals) process.removeListener(signal, stop); }
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch((error: unknown) => { console.error((error as Error).message); process.exitCode = 1; });

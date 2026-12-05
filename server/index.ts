@@ -138,6 +138,8 @@ async function main(): Promise<void> {
   };
   // SIGHUP comes from a closed terminal or a dropped SSH session. The listeners stay installed: a repeated signal (a second Ctrl+C) would
   // otherwise get the default action, or tsx's own handler, and exit before close() has stopped the provider job and saved the workspace.
-  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => { void shutdown(); });
+  // close() rejects when its save fails (for example, on a full disk), but only after it has stopped the job and its process groups; report that
+  // with exit code 1 instead of an unhandled rejection, so the process still exits only once its event loop drains.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => { shutdown().catch((error: unknown) => { console.error('The workspace could not be saved on shutdown:', error); process.exitCode = 1; }); });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch((error: unknown) => { console.error((error as Error).message); process.exitCode = 1; });

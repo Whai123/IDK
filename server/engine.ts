@@ -673,17 +673,21 @@ export class WorkspaceEngine {
     if (this.closed) return;
     this.closed = true; if (this.timer) clearInterval(this.timer);
     const job = this.job; if (job) { job.invalidated = true; job.controller.abort(); }
-    await this.locked(async () => {
-      const live = this.data.live;
-      for (const task of live.tasks) if (task.status === 'running') { task.status = 'paused'; this.data.pausedFrom[task.id] = 'queued'; task.updatedAt = this.time(); }
-      if (job) { live.runtime.status = 'interrupted'; live.runtime.error = 'Server shutdown interrupted the provider job. Review retained work before resuming.'; }
-      live.runtime.activeTaskId = null; live.runtime.nextCycleAt = null;
-      // Only an interrupted job forces a checkpoint; otherwise one is recorded only if closing changed something, so plain restarts keep the real history.
-      await this.persist('shutdown', 'Workspace server closed', job ? 'A provider job was interrupted; review retained output before resuming.' : 'Server closed without an active provider job. No provider completion is implied.', job ? [this.data.activeMode] : []); this.emit();
-    });
-    if (job?.promise) await Promise.race([job.promise, new Promise<void>((resolve) => { const timer = setTimeout(resolve, 5000); timer.unref(); })]);
-    // The process may exit before a pending 1 s SIGKILL escalation fires; finish it so provider group members that ignore SIGTERM do not outlive the server.
-    await settleProviderKills();
-    this.listeners.clear();
+    try {
+      await this.locked(async () => {
+        const live = this.data.live;
+        for (const task of live.tasks) if (task.status === 'running') { task.status = 'paused'; this.data.pausedFrom[task.id] = 'queued'; task.updatedAt = this.time(); }
+        if (job) { live.runtime.status = 'interrupted'; live.runtime.error = 'Server shutdown interrupted the provider job. Review retained work before resuming.'; }
+        live.runtime.activeTaskId = null; live.runtime.nextCycleAt = null;
+        // Only an interrupted job forces a checkpoint; otherwise one is recorded only if closing changed something, so plain restarts keep the real history.
+        await this.persist('shutdown', 'Workspace server closed', job ? 'A provider job was interrupted; review retained output before resuming.' : 'Server closed without an active provider job. No provider completion is implied.', job ? [this.data.activeMode] : []); this.emit();
+      });
+    } finally {
+      // A failed shutdown save (for example, a full disk) still waits for the aborted job and settles its process groups; close() rejects only after that.
+      if (job?.promise) await Promise.race([job.promise, new Promise<void>((resolve) => { const timer = setTimeout(resolve, 5000); timer.unref(); })]);
+      // The process may exit before a pending 1 s SIGKILL escalation fires; finish it so provider group members that ignore SIGTERM do not outlive the server.
+      await settleProviderKills();
+      this.listeners.clear();
+    }
   }
 }
