@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { lstat, mkdtemp, realpath, rmdir, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdtemp, open, readdir, realpath, rmdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Agent, Decision, Evidence, Message, ProviderId, ProviderStatus, Task } from '../src/lib/types.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
@@ -12,6 +13,8 @@ export interface CommandInput {
   signal?: AbortSignal;
   timeoutMs?: number;
   outputLimitBytes?: number;
+  /** The child's environment; the server's own by default. Its PATH is sanitised either way. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface CommandResult {
@@ -25,6 +28,20 @@ export interface CommandResult {
 
 export type CommandRunner = (command: string, args: string[], options?: CommandInput) => Promise<CommandResult>;
 
+/**
+ * The child's environment with only absolute, non-empty PATH entries. Spawn searches PATH after changing into cwd, which is the inspected repository
+ * or a task worktree, so a relative entry (such as node_modules/.bin) or an empty one (the cwd itself) would run a git or CLI that the repository supplies.
+ */
+function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const result = { ...env };
+  for (const key of Object.keys(result).filter(name => name.toUpperCase() === 'PATH')) {
+    const entries = (result[key] ?? '').split(delimiter).filter(entry => entry && isAbsolute(entry));
+    // An empty PATH would mean the cwd again; without one, the system's default search path applies.
+    if (entries.length) result[key] = entries.join(delimiter); else delete result[key];
+  }
+  return result;
+}
+
 /** Native processes only: no shell interpolation, bounded output, and cancellable process groups. */
 export const runCommand: CommandRunner = (command, args, options = {}) => new Promise((resolve, reject) => {
   if (options.signal?.aborted) {
@@ -32,7 +49,7 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
     return;
   }
   const limit = options.outputLimitBytes ?? 4 * 1024 * 1024;
-  const child = spawn(command, args, { cwd: options.cwd, shell: false, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(command, args, { cwd: options.cwd, env: childEnvironment(options.env), shell: false, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
   let stdout = '', stderr = '', bytes = 0, interrupted = false, timedOut = false, truncated = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   const kill = (force = false) => {
@@ -96,7 +113,9 @@ function withCwdCheck(runner: CommandRunner): CommandRunner {
 const AUTH_STATUS_ARGS: Record<ProviderId, string[]> = { codex: ['login', 'status'], claude: ['auth', 'status', '--json'] };
 const RUN_ARGS: Record<ProviderId, string[]> = {
   codex: ['exec', '--json', '--sandbox', 'workspace-write', '--color', 'never', '-'],
-  claude: ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits'],
+  // The worktree is a checkout of the repository, so only the founder's user settings load: hooks, permission rules and MCP servers committed in
+  // .claude/settings.json or .mcp.json would otherwise run outside any sandbox. MCP servers come only from --mcp-config, which is never passed.
+  claude: ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--setting-sources', 'user', '--strict-mcp-config'],
 };
 
 async function checkProvider(id: ProviderId, runner: CommandRunner): Promise<ProviderStatus> {
@@ -248,11 +267,55 @@ function commandEvidence(stdout: string): Evidence[] {
   return result;
 }
 
-async function snapshotWorkspace(path: string, runner: CommandRunner, existingDiff?: CommandResult, existingUntracked?: CommandResult): Promise<string | null> {
+// A small regular file (never a symlink), or null.
+async function smallFile(path: string, maxBytes = 4096): Promise<string | null> {
+  let handle;
+  try { handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); } catch { return null; }
   try {
-    const options = { cwd: path, timeoutMs: 8000, outputLimitBytes: 1024 * 1024 };
-    const diff = existingDiff ?? await runner('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--'], options);
-    const untracked = existingUntracked ?? await runner('git', ['ls-files', '--others', '--exclude-standard', '-z'], { ...options, outputLimitBytes: 65_536 });
+    const info = await handle.stat();
+    return info.isFile() && info.size <= maxBytes ? await handle.readFile('utf8') : null;
+  } catch { return null; } finally { await handle.close(); }
+}
+
+/**
+ * The gitdir Git registered for `workspace` in the connected repository's common dir: `<common>/worktrees/<id>`, whose `gitdir` file names
+ * `<workspace>/.git`. It is found from the repository's side only, so nothing in the worktree (its own `.git` file included) can choose it.
+ * Null unless exactly one registration names the canonical `workspace`.
+ */
+export async function registeredGitDir(commonDir: string, workspace: string): Promise<string | null> {
+  const admin = join(commonDir, 'worktrees'), matches: string[] = [];
+  for (const entry of await readdir(admin, { withFileTypes: true }).catch(() => [])) {
+    if (!entry.isDirectory()) continue;
+    const gitDir = join(admin, entry.name), recorded = (await smallFile(join(gitDir, 'gitdir')))?.trim();
+    if (!recorded) continue;
+    // Git records an absolute path, or one relative to the gitdir (worktree.useRelativePaths).
+    const pointer = resolve(gitDir, recorded);
+    if (basename(pointer) !== '.git') continue;
+    if (dirname(pointer) === workspace || await realpath(dirname(pointer)).then(path => path === workspace, () => false)) matches.push(gitDir);
+  }
+  return matches.length === 1 ? matches[0] : null;
+}
+
+/**
+ * Global git options for a worktree an agent may have touched. With the registered gitdir and the work tree given explicitly, git reads no `.git`
+ * file in the worktree, so its config, fsmonitor hook and filters come only from the connected repository and the founder's own Git config.
+ * Diffs there also need `--ignore-submodules=all`: checking a submodule would run git inside a nested `.git` that the agent could have written.
+ */
+export function explicitWorktree(gitDir: string, workspace: string): string[] {
+  return [`--git-dir=${gitDir}`, `--work-tree=${workspace}`];
+}
+
+const WORKTREE_DIFF = ['diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', 'HEAD', '--'];
+const WORKTREE_UNTRACKED = ['ls-files', '--others', '--exclude-standard', '-z'];
+
+function worktreeGit(runner: CommandRunner, gitDir: string, workspace: string, args: string[], options: CommandInput): Promise<CommandResult> {
+  return runner('git', ['-c', 'core.fsmonitor=false', ...explicitWorktree(gitDir, workspace), ...args], { timeoutMs: 8000, ...options, cwd: workspace });
+}
+
+async function snapshotWorkspace(path: string, gitDir: string, runner: CommandRunner, existingDiff?: CommandResult, existingUntracked?: CommandResult): Promise<string | null> {
+  try {
+    const diff = existingDiff ?? await worktreeGit(runner, gitDir, path, WORKTREE_DIFF, { outputLimitBytes: 1024 * 1024 });
+    const untracked = existingUntracked ?? await worktreeGit(runner, gitDir, path, WORKTREE_UNTRACKED, { outputLimitBytes: 65_536 });
     if ([diff, untracked].some(result => result.exitCode !== 0 || result.truncated || result.timedOut || result.interrupted)) return null;
     const names = untracked.stdout.split('\0').filter(Boolean).sort();
     if (names.length > 200) return null;
@@ -312,16 +375,19 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     if (status.exitCode !== 0 || status.truncated) return failure('Could not confirm the repository state. Inspect Git status before starting a provider task.');
     if (status.stdout.length) return failure('Commit or move uncommitted changes first. Provider tasks start from a clean committed repository so their isolated worktree contains your current work.');
     let baseRevision = revision.stdout.trim();
+    const originalCommon = await runner('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], gitOptions);
+    if (originalCommon.exitCode !== 0 || originalCommon.truncated) return failure('Could not locate the repository’s Git directory. Inspect the repository before starting a provider task.');
+    const commonDir = await realpath(originalCommon.stdout.trim());
+    // Every git command the server runs in the worktree names the gitdir registered for it here, never one its .git file names (see explicitWorktree).
+    let gitDir: string | null;
     if (input.upstreamWorkspacePath) {
       const candidateWorkspace = await realpath(input.upstreamWorkspacePath).catch((error: unknown) => { if (missingPath(error)) return null; throw error; });
       if (candidateWorkspace === null) return upstreamMissing('The inherited task worktree does not exist. It may have been removed outside this workspace; no provider was started.');
       if (candidateWorkspace === await realpath(input.repoPath)) return failure('The original checkout cannot be used as an inherited task workspace.');
-      const originalCommon = await runner('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], gitOptions);
-      const upstreamOptions = { ...gitOptions, cwd: candidateWorkspace };
-      const upstreamCommon = await runner('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], upstreamOptions);
-      const upstreamRoot = await runner('git', ['rev-parse', '--show-toplevel'], upstreamOptions);
-      if (originalCommon.exitCode !== 0 || upstreamCommon.exitCode !== 0 || upstreamRoot.exitCode !== 0 || await realpath(originalCommon.stdout.trim()) !== await realpath(upstreamCommon.stdout.trim()) || await realpath(upstreamRoot.stdout.trim()) !== candidateWorkspace) return failure('The inherited workspace is not a worktree of the connected repository.');
-      const upstreamRevision = await runner('git', ['rev-parse', '--verify', 'HEAD'], upstreamOptions);
+      // An earlier agent could have rewritten the inherited worktree's .git file, so its identity comes from the connected repository's registrations.
+      gitDir = await registeredGitDir(commonDir, candidateWorkspace);
+      if (!gitDir) return failure('The inherited workspace is not a worktree of the connected repository.');
+      const upstreamRevision = await worktreeGit(runner, gitDir, candidateWorkspace, ['rev-parse', '--verify', 'HEAD'], gitOptions);
       if (upstreamRevision.exitCode !== 0) return failure('The inherited workspace has no valid committed base revision.');
       baseRevision = upstreamRevision.stdout.trim();
       workspacePath = candidateWorkspace;
@@ -336,9 +402,15 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       if (added.exitCode !== 0) return failure('Git could not create an isolated worktree. Check worktree permissions and repository configuration.');
       // Report the path only once Git has created the worktree, so a failed add never records a missing workspace.
       workspacePath = createdWorkspace;
+      gitDir = await registeredGitDir(commonDir, createdWorkspace);
+      if (!gitDir) return failure('Git did not register the isolated worktree it created. Check git worktree list in the connected repository.');
     }
+    // The .git file is compared after the run. The CLI's own git commands run in the worktree through it, so it must name the registered gitdir first.
+    const pointer = await smallFile(join(workspacePath!, '.git'));
+    const pointerTarget = pointer && /^gitdir: (.+)$/m.exec(pointer)?.[1].trim();
+    if (!pointerTarget || await realpath(resolve(workspacePath!, pointerTarget)).catch(() => null) !== gitDir) return failure('The task worktree’s .git file does not point to the Git directory registered for it in the connected repository, so it was changed outside Git. No provider was started; review the retained worktree.');
     records.push(evidence('Isolated task revision', `Base revision: ${baseRevision}\nWorktree: ${workspacePath}`, 'command'));
-    const before = await snapshotWorkspace(workspacePath!, runner);
+    const before = await snapshotWorkspace(workspacePath!, gitDir, runner);
     const result = await runner(input.provider, RUN_ARGS[input.provider], {
       cwd: workspacePath, input: promptFor(input), signal: input.signal,
       timeoutMs: Math.min(Math.max(input.timeoutMs ?? 300_000, 1000), 3_600_000),
@@ -349,19 +421,21 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     const report = finalReport(result.stdout, input.provider);
     if (report) records.push(evidence('Agent final report', `${report.status}: ${report.summary}`, 'report', 'agent'));
     // Inspect changes even after an interrupted provider run, retaining partial work for review.
-    const diff = await runner('git', ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--'], { cwd: workspacePath, timeoutMs: 8000, outputLimitBytes: 1024 * 1024 });
+    const diff = await worktreeGit(runner, gitDir, workspacePath!, WORKTREE_DIFF, { outputLimitBytes: 1024 * 1024 });
     if (diff.exitCode === 0) records.push(evidence('Tracked file diff', diff.stdout ? `${diff.stdout}${diff.truncated ? '\n[Diff truncated; inspect the retained worktree.]' : ''}` : 'No tracked file changes.', 'diff'));
     else records.push(evidence('Diff inspection failed', `git diff exited ${diff.exitCode ?? 'without an exit code'}. Inspect the retained worktree.`, 'command'));
-    const untracked = await runner('git', ['ls-files', '--others', '--exclude-standard', '-z'], { cwd: workspacePath, timeoutMs: 8000, outputLimitBytes: 65_536 });
+    const untracked = await worktreeGit(runner, gitDir, workspacePath!, WORKTREE_UNTRACKED, { outputLimitBytes: 65_536 });
     if (untracked.exitCode === 0 && untracked.stdout) records.push(evidence('New files in retained worktree', `${untracked.stdout.split('\0').filter(Boolean).slice(0, 100).join('\n')}${untracked.truncated ? '\n[File listing truncated.]' : ''}\nNew file contents remain in the worktree; tracked diff does not include them.`, 'file'));
-    const after = await snapshotWorkspace(workspacePath!, runner, diff, untracked);
+    const identityChanged = await smallFile(join(workspacePath!, '.git')) !== pointer;
+    if (identityChanged) records.push(evidence('Worktree Git identity changed', `The worktree's .git file changed during this task; before the run it read:\n${pointer.trim()}\nThe server ignored the changed file: the diff and new-file listing above come from the registered Git directory ${gitDir}. Treat the worktree as changed and review its .git file before using it.`, 'command'));
+    const after = identityChanged ? null : await snapshotWorkspace(workspacePath!, gitDir, runner, diff, untracked);
     const comparisonIncomplete = before === null || after === null;
     const worktreeChanged = comparisonIncomplete || before !== after;
     records.push(evidence('Task workspace comparison', comparisonIncomplete ? 'Before/after Git diff or untracked-file metadata comparison was incomplete. Treat the workspace as changed and require renewed review.' : worktreeChanged ? 'The tracked diff or untracked-file metadata changed during this task. Re-review inherited delivery work before acceptance.' : 'The tracked diff and untracked-file metadata were unchanged during this task. This does not prove tests passed and excludes Git-ignored files.', 'command'));
     return {
       ...result, workspacePath, evidence: records, directionRequest: report?.directionRequest, worktreeChanged,
       blockedReason: report?.invalidDirection ? 'Malformed founder direction request: a valid question and summary are required before continuing.' : report?.status === 'blocked' ? report.summary : undefined,
-      error: result.timedOut ? 'Provider task reached its time limit; partial work was retained.' : result.truncated ? 'Provider output reached its limit; partial work was retained.' : result.exitCode !== 0 && !result.interrupted ? 'Provider task did not exit successfully. Review its output and retained worktree.' : report?.invalidDirection ? 'Agent requested founder direction without a valid question and summary. Review its report before restarting the task.' : undefined,
+      error: identityChanged ? 'The agent changed the worktree’s .git file during the task, so the worktree’s Git identity is no longer trusted. Review the retained worktree.' : result.timedOut ? 'Provider task reached its time limit; partial work was retained.' : result.truncated ? 'Provider output reached its limit; partial work was retained.' : result.exitCode !== 0 && !result.interrupted ? 'Provider task did not exit successfully. Review its output and retained worktree.' : report?.invalidDirection ? 'Agent requested founder direction without a valid question and summary. Review its report before restarting the task.' : undefined,
     };
   } catch (error) {
     if (error instanceof MissingDirectoryError) {

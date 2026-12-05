@@ -2,7 +2,7 @@ import { lstat, open, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, win32 } from 'node:path';
 import type { TaskFile, TaskFileResponse, TaskFilesResponse, WorkspaceState } from '../src/lib/types.ts';
-import { runCommand } from './providers.ts';
+import { explicitWorktree, registeredGitDir, runCommand } from './providers.ts';
 import type { CommandRunner } from './providers.ts';
 
 const MAX_FILES = 200;
@@ -49,17 +49,25 @@ async function git(runner: CommandRunner, cwd: string, args: string[], outputLim
   return result;
 }
 
-async function taskWorkspace(state: WorkspaceState, taskId: string, runner: CommandRunner): Promise<string> {
+// The worktree and the gitdir registered for it. Inventory git commands name that gitdir, so opening task files never runs config, an fsmonitor hook or
+// filters that an agent chose by rewriting the worktree's .git file or writing a nested one (see explicitWorktree).
+async function taskWorkspace(state: WorkspaceState, taskId: string, runner: CommandRunner): Promise<{ workspace: string; gitDir: string }> {
   const task = state.tasks.find(item => item.id === taskId);
   if (!task) throw new ArtifactError('Unknown task in the active workspace.', 404);
   if (!task.workspacePath) throw new ArtifactError('This task has no retained native worktree. Its reports and attached previews remain available in the Workbench.', 409);
   if (!state.company.repoPath) throw new ArtifactError('Connect the repository before inspecting task files.', 409);
-  return (await retainedWorktree(state.company.repoPath, task.workspacePath, runner)).workspace;
+  const { workspace, common } = await retainedWorktree(state.company.repoPath, task.workspacePath, runner);
+  const gitDir = await registeredGitDir(common, workspace);
+  if (!gitDir) throw new ArtifactError('The task workspace is not a registered retained worktree of this repository.', 403);
+  return { workspace, gitDir };
 }
 
-/** Canonical paths of the connected checkout and of a separate, registered worktree of it. File inspection and worktree removal both require this. */
-export async function retainedWorktree(repoPath: string, workspacePath: string, runner: CommandRunner): Promise<{ repo: string; workspace: string }> {
-  let repo: string, workspace: string;
+/**
+ * Canonical paths of the connected checkout, of a separate, registered worktree of it, and of the checkout's Git common dir. File inspection and worktree
+ * removal both require this.
+ */
+export async function retainedWorktree(repoPath: string, workspacePath: string, runner: CommandRunner): Promise<{ repo: string; workspace: string; common: string }> {
+  let repo: string, workspace: string, common: string;
   try { repo = await realpath(repoPath); workspace = await realpath(workspacePath); }
   catch { throw new ArtifactError('The connected repository or retained task worktree is no longer available.', 409); }
   if (repo === workspace || !(await stat(workspace)).isDirectory()) throw new ArtifactError('Task files require a separate retained Git worktree.', 403);
@@ -69,7 +77,8 @@ export async function retainedWorktree(repoPath: string, workspacePath: string, 
   const workspaceCommon = await git(runner, workspace, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 8192);
   if ([repoRoot, workspaceRoot, repoCommon, workspaceCommon].some(result => result.truncated)) throw new ArtifactError('Git worktree identity exceeded the inspection limit.', 409);
   try {
-    if (await realpath(repoRoot.stdout.trim()) !== repo || await realpath(workspaceRoot.stdout.trim()) !== workspace || await realpath(repoCommon.stdout.trim()) !== await realpath(workspaceCommon.stdout.trim())) throw new ArtifactError('The task worktree does not belong to the connected repository.', 403);
+    common = await realpath(repoCommon.stdout.trim());
+    if (await realpath(repoRoot.stdout.trim()) !== repo || await realpath(workspaceRoot.stdout.trim()) !== workspace || common !== await realpath(workspaceCommon.stdout.trim())) throw new ArtifactError('The task worktree does not belong to the connected repository.', 403);
   } catch (error) { if (error instanceof ArtifactError) throw error; throw new ArtifactError('Could not confirm the retained worktree identity.', 409); }
   // Every retained or stale worktree adds a listing entry, so this listing has its own, much larger bound; a truncated listing still authorizes nothing.
   const registered = await git(runner, repo, ['worktree', 'list', '--porcelain', '-z'], MAX_WORKTREE_LIST_BYTES, 30_000);
@@ -84,7 +93,7 @@ export async function retainedWorktree(repoPath: string, workspacePath: string, 
     }
   }
   if (!registeredWorkspace) throw new ArtifactError('The task workspace is not a registered retained worktree of this repository.', 403);
-  return { repo, workspace };
+  return { repo, workspace, common };
 }
 
 async function canonicalFile(workspace: string, path: string): Promise<string> {
@@ -98,9 +107,9 @@ async function canonicalFile(workspace: string, path: string): Promise<string> {
   return canonical;
 }
 
-async function inventory(workspace: string, runner: CommandRunner): Promise<{ files: TaskFile[]; truncated: boolean }> {
-  const changes = await git(runner, workspace, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--name-status', '-z', 'HEAD', '--']);
-  const untracked = await git(runner, workspace, ['ls-files', '--others', '--exclude-standard', '-z']);
+async function inventory(workspace: string, gitDir: string, runner: CommandRunner): Promise<{ files: TaskFile[]; truncated: boolean }> {
+  const changes = await git(runner, workspace, [...explicitWorktree(gitDir, workspace), 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all', '--name-status', '-z', 'HEAD', '--']);
+  const untracked = await git(runner, workspace, [...explicitWorktree(gitDir, workspace), 'ls-files', '--others', '--exclude-standard', '-z']);
   const candidates = new Map<string, TaskFile['status']>();
   const fields = changes.stdout.split('\0');
   if (changes.truncated || (changes.stdout && !changes.stdout.endsWith('\0'))) fields.pop();
@@ -130,15 +139,15 @@ async function inventory(workspace: string, runner: CommandRunner): Promise<{ fi
 }
 
 export async function listTaskFiles(state: WorkspaceState, taskId: string, runner: CommandRunner = runCommand): Promise<TaskFilesResponse> {
-  const workspace = await taskWorkspace(state, taskId, runner);
-  return { taskId, ...await inventory(workspace, runner) };
+  const { workspace, gitDir } = await taskWorkspace(state, taskId, runner);
+  return { taskId, ...await inventory(workspace, gitDir, runner) };
 }
 
 /** Returns JSON text only; HTML is never served as an active server document. */
 export async function readTaskFile(state: WorkspaceState, taskId: string, path: string, runner: CommandRunner = runCommand): Promise<TaskFileResponse> {
   safeRelativePath(path);
   if (protectedPath(path)) throw new ArtifactError('Credential and environment files cannot be previewed.', 403);
-  const workspace = await taskWorkspace(state, taskId, runner), current = await inventory(workspace, runner);
+  const { workspace, gitDir } = await taskWorkspace(state, taskId, runner), current = await inventory(workspace, gitDir, runner);
   const entry = current.files.find(item => item.path === path);
   if (!entry) throw new ArtifactError('The requested file is not in this task’s bounded changed-file inventory.', 404);
   if (entry.status === 'deleted') throw new ArtifactError('This changed file was deleted.', 404);

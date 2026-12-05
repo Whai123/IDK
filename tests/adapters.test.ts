@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstat, mkdtemp, readdir, readFile, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { access, lstat, mkdtemp, readdir, readFile, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
 import { checkProviders, runCommand, runProviderTask } from '../server/providers.ts';
 import type { CommandRunner, ProviderTaskInput, ProviderTaskResult } from '../server/providers.ts';
+import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
 
 async function repository(commit = false): Promise<string> {
   const path = await mkdtemp(join(tmpdir(), 'startup-adapter-test-'));
@@ -157,7 +159,8 @@ test('Claude execution uses native permission controls and treats conversation a
   try {
     const runner = providerRunner(async (command, args) => {
       assert.equal(command, 'claude');
-      assert.deepEqual(args, ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits']);
+      // Only the founder's user settings load: hooks, permission rules and MCP servers committed in the repository (.claude/settings.json, .mcp.json) would run outside any sandbox.
+      assert.deepEqual(args, ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits', '--setting-sources', 'user', '--strict-mcp-config']);
       return { exitCode: 0, stdout: '{"type":"result","result":"Tests passed according to the agent"}\n', stderr: '' };
     });
     result = await runProviderTask({ ...input(path, runner), provider: 'claude' });
@@ -311,7 +314,7 @@ test('incomplete workspace snapshots conservatively require renewed review', asy
     let diffCalls = 0;
     const ordinary = providerRunner(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
     const runner: CommandRunner = async (command, args, options) => {
-      if (command === 'git' && args[0] === 'diff' && diffCalls++ === 0) return { exitCode: 1, stdout: '', stderr: 'Fixture snapshot failed' };
+      if (command === 'git' && args.includes('diff') && diffCalls++ === 0) return { exitCode: 1, stdout: '', stderr: 'Fixture snapshot failed' };
       return ordinary(command, args, options);
     };
     result = await runProviderTask(input(path, runner));
@@ -563,5 +566,89 @@ test('a worktree deleted while the provider runs is not reported as a missing na
     await runCommand('git', ['worktree', 'prune'], { cwd: path });
     if (created) await rm(dirname(created), { recursive: true, force: true });
     await cleanup(path, inherited);
+  }
+});
+
+const completedReport = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ status: 'completed', summary: 'Fixture edits only; no model or project tests were executed.' }) } }) + '\n';
+
+test('an agent that rewrites its worktree .git pointer cannot make the server run its Git config, and the changed identity fails the run', async () => {
+  const path = await repository(true);
+  const outside = await mkdtemp(join(tmpdir(), 'startup-outside-test-')), marker = join(outside, 'server-ran-agent-git-config');
+  let result: ProviderTaskResult | undefined;
+  try {
+    result = await runProviderTask(input(path, providerRunner(async (_command, _args, options) => {
+      await writeFile(join(options!.cwd!, 'README.md'), '# Changed by the agent\n');
+      await rewriteGitPointer(options!.cwd!, marker, 'standalone');
+      return { exitCode: 0, stdout: completedReport, stderr: '' };
+    })));
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'no fsmonitor or filter command of the agent ran in the server');
+    assert.ok(result.evidence?.some(item => item.label === 'Tracked file diff' && item.detail.includes('+# Changed by the agent')), 'the diff comes from the registered gitdir and still shows the edit');
+    assert.ok(result.evidence?.some(item => item.label === 'New files in retained worktree' && item.detail.includes('.agentgit/') && item.detail.includes('.gitattributes')));
+    assert.ok(result.evidence?.some(item => item.label === 'Worktree Git identity changed' && item.source === 'observed'));
+    assert.ok(result.evidence?.some(item => item.label === 'Task workspace comparison' && item.detail.includes('comparison was incomplete')));
+    assert.equal(result.worktreeChanged, true);
+    assert.match(result.error ?? '', /\.git file/);
+    assert.equal((await runCommand('git', ['status', '--porcelain'], { cwd: path })).stdout, '');
+    // A successor never starts a CLI, whose own git commands would follow the rewritten pointer, in that worktree.
+    let successorRuns = 0;
+    const successor = await runProviderTask({ ...input(path, providerRunner(async () => { successorRuns++; return { exitCode: 0, stdout: completedReport, stderr: '' }; })), upstreamWorkspacePath: result.workspacePath });
+    assert.match(successor.error ?? '', /does not point to the Git directory registered for it/);
+    assert.equal(successorRuns, 0);
+    assert.equal(successor.worktreeChanged, true);
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null);
+  } finally { await cleanup(path, result); await rm(outside, { recursive: true, force: true }); }
+});
+
+test('an agent that plants a gitfile in a submodule path cannot make the server run its Git config', async () => {
+  const path = await repository(true);
+  const outside = await mkdtemp(join(tmpdir(), 'startup-outside-test-')), marker = join(outside, 'server-ran-agent-git-config'), library = join(outside, 'library');
+  let result: ProviderTaskResult | undefined;
+  try {
+    await commitSubmodule(path, library);
+    result = await runProviderTask(input(path, providerRunner(async (_command, _args, options) => {
+      await writeFile(join(options!.cwd!, 'README.md'), '# Changed beside a submodule\n');
+      await plantSubmoduleGitfile(options!.cwd!, library, marker);
+      return { exitCode: 0, stdout: completedReport, stderr: '' };
+    })));
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'git never descended into the agent-owned submodule gitdir');
+    const diff = result.evidence?.find(item => item.label === 'Tracked file diff');
+    assert.ok(diff?.detail.includes('+# Changed beside a submodule'));
+    assert.doesNotMatch(diff?.detail ?? '', /Subproject commit/);
+    assert.ok(!result.evidence?.some(item => item.label === 'Worktree Git identity changed'));
+    assert.equal(result.error, undefined);
+    assert.equal(result.worktreeChanged, true);
+  } finally { await cleanup(path, result); await rm(outside, { recursive: true, force: true }); }
+});
+
+async function executableOnPath(name: string): Promise<string> {
+  for (const entry of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(entry)) continue;
+    try { await access(join(entry, name), constants.X_OK); return join(entry, name); } catch { /* Keep looking. */ }
+  }
+  throw new Error(`${name} is not on an absolute PATH entry.`);
+}
+
+test('relative and empty PATH entries never run a git that the inspected repository or worktree supplies', async () => {
+  const path = await repository(true);
+  const outside = await mkdtemp(join(tmpdir(), 'startup-outside-test-')), marker = join(outside, 'repository-git-ran');
+  const bin = join(path, 'node_modules', '.bin'), previous = process.env.PATH;
+  try {
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, 'git'), `#!/bin/sh\necho "$@" >> '${marker}'\nexec '${await executableOnPath('git')}' "$@"\n`, { mode: 0o755 });
+    assert.equal((await runCommand('git', ['add', '-f', 'node_modules/.bin/git'], { cwd: path })).exitCode, 0);
+    assert.equal((await runCommand('git', ['-c', 'user.name=Adapter Test', '-c', 'user.email=adapter@example.test', 'commit', '-qm', 'Commit a git wrapper'], { cwd: path })).exitCode, 0);
+    process.env.PATH = ['node_modules/.bin', previous].join(delimiter);
+    const inspected = await inspectRepository(path);
+    assert.match(inspected.summary, /The checkout is clean/);
+    assert.equal((await runCommand('git', ['--version'], { cwd: path })).exitCode, 0);
+    // An environment the caller passes is sanitised too; an empty entry means the cwd.
+    assert.equal((await runCommand('git', ['--version'], { cwd: bin, env: { ...process.env, PATH: ['', 'node_modules/.bin', previous].join(delimiter) } })).exitCode, 0);
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'the repository-supplied git never ran');
+    const print = ['-e', 'process.stdout.write(`${process.env.FIXTURE_VALUE}|${process.env.PATH ?? "(unset)"}`)'];
+    assert.equal((await runCommand(process.execPath, print, { env: { FIXTURE_VALUE: 'kept', PATH: ['relative', '/usr/bin', ''].join(delimiter) } })).stdout, 'kept|/usr/bin');
+    assert.equal((await runCommand(process.execPath, print, { env: { FIXTURE_VALUE: 'kept', PATH: 'node_modules/.bin' } })).stdout, 'kept|(unset)', 'an empty PATH would mean the cwd, so none is passed');
+  } finally {
+    process.env.PATH = previous;
+    await cleanup(path); await rm(outside, { recursive: true, force: true });
   }
 });

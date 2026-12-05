@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, link, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ArtifactError, listTaskFiles, readTaskFile } from '../server/artifacts.ts';
@@ -10,6 +10,7 @@ import { createWorkspaceServer, PREVIEW_CSP } from '../server/index.ts';
 import { runCommand } from '../server/providers.ts';
 import { createState } from '../server/seed.ts';
 import type { HistoryCheckpoint, Task } from '../src/lib/types.ts';
+import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
 
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'startup-artifacts-test-')), repo = join(directory, 'repo'), workspace = join(directory, 'task');
@@ -133,6 +134,40 @@ test('the registration check still confirms a task worktree when the porcelain l
     app.task.workspacePath = forged;
     await assert.rejects(listTaskFiles(app.state, app.task.id), status(403));
   } finally { app.task.workspacePath = app.workspace; await app.close(); }
+});
+
+// Both fixtures are discarded by deleting their directory: Git refuses to remove a worktree whose .git was rewritten or that holds a submodule gitdir.
+test('opening task files never runs Git config that an agent chose by rewriting its worktree .git pointer', async () => {
+  // The rewritten pointer keeps the connected repository as its common dir, so the identity checks made through it still pass.
+  const app = await fixture(), marker = join(app.directory, 'server-ran-agent-git-config');
+  try {
+    await app.git(['config', 'extensions.worktreeConfig', 'true']);
+    await writeFile(join(app.workspace, 'README.md'), '# Changed readme\n');
+    await writeFile(join(app.workspace, 'unchanged.md'), 'Only changed files are inventoried.\n');
+    await rewriteGitPointer(app.workspace, marker, 'linked');
+    const inventory = await listTaskFiles(app.state, app.task.id);
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'listing the files ran no fsmonitor or filter command of the agent');
+    assert.equal(inventory.files.find(file => file.path === 'README.md')?.status, 'modified');
+    assert.ok(!inventory.files.some(file => file.path === 'unchanged.md'));
+    assert.equal((await readTaskFile(app.state, app.task.id, 'README.md')).content, '# Changed readme\n');
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'no fsmonitor or filter command of the agent ran in the server');
+  } finally { await rm(app.directory, { recursive: true, force: true }); }
+});
+
+test('opening task files never descends into a gitfile an agent planted in a submodule path', async () => {
+  const app = await fixture(), library = join(app.directory, 'library'), marker = join(app.directory, 'server-ran-agent-git-config');
+  try {
+    await commitSubmodule(app.repo, library);
+    await app.git(['checkout', '-q', '--detach', (await app.git(['rev-parse', 'HEAD'])).stdout.trim()], app.workspace);
+    await plantSubmoduleGitfile(app.workspace, library, marker);
+    await writeFile(join(app.workspace, 'README.md'), '# Changed readme\n');
+    const inventory = await listTaskFiles(app.state, app.task.id);
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'listing the files ran no fsmonitor or filter command of the agent');
+    assert.equal(inventory.files.find(file => file.path === 'README.md')?.status, 'modified');
+    assert.ok(!inventory.files.some(file => file.path === 'sub'));
+    assert.equal((await readTaskFile(app.state, app.task.id, 'README.md')).content, '# Changed readme\n');
+    assert.equal(await readFile(marker, 'utf8').catch(() => null), null, 'no fsmonitor or filter command of the agent ran in the server');
+  } finally { await rm(app.directory, { recursive: true, force: true }); }
 });
 
 test('HTTP preview routes isolate HTML scripts and use captured replay data without live file reads', async () => {
