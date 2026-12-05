@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Agent, Decision, Evidence, Message, ProviderId, ProviderStatus, Task } from '../src/lib/types.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 
@@ -16,6 +17,9 @@ export interface CommandInput {
   outputLimitBytes?: number;
   /** The child's environment; the server's own by default. Its PATH is sanitised either way. */
   env?: NodeJS.ProcessEnv;
+  /** Resolve only once nothing is left running in the command's process group: what the command leaves there is SIGTERMed when it exits and
+   * SIGKILLed 1 s later. For a command whose effects are inspected as soon as it resolves, such as a provider CLI in a task worktree. */
+  settleGroup?: boolean;
 }
 
 export interface CommandResult {
@@ -61,6 +65,28 @@ export async function settleProviderKills(): Promise<void> {
   for (const pgid of [...pendingGroupKills.keys()]) killGroup(pgid);
 }
 
+// Signal 0 also finds a zombie, and an orphan stays one when no init reaps it (some containers' init never does).
+function groupExists(pgid: number): boolean {
+  try { process.kill(-pgid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+// For settleGroup: waits for the group SIGTERMed when its leader exited to empty, and SIGKILLs it 1 s after that exit. A SIGKILLed process starts no
+// further system call, so as a zombie may never be reaped, this then waits only briefly for the group to empty.
+async function settleGroup(pgid: number): Promise<void> {
+  const deadline = Date.now() + 1000;
+  while (groupExists(pgid)) {
+    if (Date.now() >= deadline) {
+      killGroup(pgid);
+      const killedBy = Date.now() + EXIT_OUTPUT_GRACE_MS;
+      while (groupExists(pgid) && Date.now() < killedBy) await delay(20);
+      return;
+    }
+    await delay(20);
+  }
+  // The group is empty, so a pending SIGKILL could only reach a new group that reused its id.
+  clearTimeout(pendingGroupKills.get(pgid)); pendingGroupKills.delete(pgid);
+}
+
 /** Native processes only: no shell interpolation, bounded output, and cancellable process groups. */
 export const runCommand: CommandRunner = (command, args, options = {}) => new Promise((resolve, reject) => {
   if (options.signal?.aborted) {
@@ -74,6 +100,7 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
   // One decoder per stream keeps a multi-byte character that straddles two pipe reads intact.
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
   let stdout = '', stderr = '', bytes = 0, interrupted = false, timedOut = false, truncated = false, exitCode: number | null = null, settled = false;
+  let closed = false, groupDone = !(grouped && options.settleGroup);
   let killTimer: ReturnType<typeof setTimeout> | undefined, graceTimer: ReturnType<typeof setTimeout> | undefined;
   const kill = () => {
     if (grouped && child.pid) {
@@ -101,7 +128,7 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
   options.signal?.addEventListener('abort', abort, { once: true });
   const timeout = setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs ?? 120_000);
   timeout.unref();
-  // A pending group kill is never cancelled: descendants can outlive the CLI, whatever its exit.
+  // cleanup never cancels a pending group kill: descendants can outlive the CLI, whatever its exit.
   const cleanup = () => {
     settled = true;
     clearTimeout(timeout); clearTimeout(graceTimer);
@@ -118,12 +145,19 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
   child.on('exit', code => {
     exitCode = code;
     // Whatever the CLI left in its group, such as a backgrounded writer or server, must not keep running or changing the worktree after this
-    // command's evidence is recorded: SIGTERM it now and SIGKILL it 1 s later, on every exit.
+    // command's evidence is recorded: SIGTERM it now and SIGKILL it 1 s later, on every exit. With settleGroup, the result also waits for that.
     if (grouped) kill();
-    // Something outside the group can still hold the pipes open. Read for a short grace period (and one more poll), then stop reading.
-    graceTimer = setTimeout(() => setImmediate(() => { child.stdout.destroy(); child.stderr.destroy(); finish(); }), EXIT_OUTPUT_GRACE_MS);
+    const drain = () => {
+      if (settled) return;
+      groupDone = true;
+      if (closed) { finish(); return; }
+      // Something outside the group can still hold the pipes open. Read for a short grace period (and one more poll), then stop reading.
+      graceTimer = setTimeout(() => setImmediate(() => { child.stdout.destroy(); child.stderr.destroy(); finish(); }), EXIT_OUTPUT_GRACE_MS);
+    };
+    // Until the group is settled, a member could still change what the caller inspects once this resolves.
+    if (groupDone) drain(); else void settleGroup(child.pid!).then(drain);
   });
-  child.on('close', code => { exitCode = code; finish(); });
+  child.on('close', code => { exitCode = code; closed = true; if (groupDone) finish(); });
   child.stdin.on('error', () => { /* The process may exit before consuming its prompt. */ });
   child.stdin.end(options.input ?? '');
 });
@@ -507,7 +541,8 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     const submodulesBefore = await populatedSubmodules(runner, gitDir, workspacePath!);
     const before = await snapshotWorkspace(workspacePath!, gitDir, runner);
     const result = await runner(input.provider, RUN_ARGS[input.provider], {
-      cwd: workspacePath, input: promptFor(input), signal: input.signal,
+      // What the CLI leaves in its process group must be gone before the diff, file listing and after snapshot are taken.
+      cwd: workspacePath, input: promptFor(input), signal: input.signal, settleGroup: true,
       timeoutMs: Math.min(Math.max(input.timeoutMs ?? 300_000, 1000), 3_600_000),
       outputLimitBytes: Math.min(Math.max(input.outputLimitBytes ?? 4 * 1024 * 1024, 1024), 8 * 1024 * 1024),
     });
