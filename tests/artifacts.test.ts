@@ -12,8 +12,8 @@ import { createState } from '../server/seed.ts';
 import type { HistoryCheckpoint, Task } from '../src/lib/types.ts';
 import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
 
-async function fixture() {
-  const directory = await mkdtemp(join(tmpdir(), 'startup-artifacts-test-')), repo = join(directory, 'repo'), workspace = join(directory, 'task');
+async function fixture(repoName = 'repo', workspaceName = 'task') {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-artifacts-test-')), repo = join(directory, repoName), workspace = join(directory, workspaceName);
   await mkdir(repo);
   const git = async (args: string[], cwd = repo) => {
     const result = await runCommand('git', args, { cwd, timeoutMs: 5000 });
@@ -113,6 +113,33 @@ test('task inventory bounds its file count and reports native inspection failure
     await assert.rejects(listTaskFiles(app.state, app.task.id), status(409));
     await assert.rejects(listTaskFiles(app.state, 'unknown-task'), status(404));
   } finally { app.task.workspacePath = app.workspace; await app.close(); }
+});
+
+test('thousands of new files give a truncated inventory instead of a failed inspection, and changed files stay readable', async () => {
+  const app = await fixture();
+  try {
+    await writeFile(join(app.workspace, 'README.md'), '# Changed readme\n');
+    // A dependency cache in an unignored directory: the untracked listing passes the 256 KiB cap and git is stopped mid-listing.
+    const prefix = `.cache/${'a'.repeat(250)}/${'b'.repeat(250)}/${'c'.repeat(200)}`;
+    const names = Array.from({ length: 1000 }, (_, index) => `${prefix}/file-${index}.txt`);
+    await mkdir(join(app.workspace, prefix), { recursive: true });
+    for (let index = 0; index < names.length; index += 200) await Promise.all(names.slice(index, index + 200).map(name => writeFile(join(app.workspace, name), 'x')));
+    const inventory = await listTaskFiles(app.state, app.task.id);
+    assert.equal(inventory.truncated, true);
+    assert.deepEqual(inventory.files[0], { path: 'README.md', status: 'modified', previewable: true });
+    assert.ok(inventory.files.length > 1 && inventory.files.length <= 200);
+    for (const file of inventory.files.slice(1)) assert.ok(names.includes(file.path) && file.status === 'added', `listed a complete name: ${file.path.slice(-40)}`);
+    assert.equal((await readTaskFile(app.state, app.task.id, 'README.md')).content, '# Changed readme\n');
+  } finally { await app.close(); }
+});
+
+test('a connected repository and task worktree whose paths end in whitespace can be inspected', async () => {
+  const app = await fixture('My Project ', 'task ');
+  try {
+    await writeFile(join(app.workspace, 'README.md'), '# Changed readme\n');
+    assert.deepEqual((await listTaskFiles(app.state, app.task.id)).files.map(file => file.path), ['README.md']);
+    assert.equal((await readTaskFile(app.state, app.task.id, 'README.md')).content, '# Changed readme\n');
+  } finally { await app.close(); }
 });
 
 test('the registration check still confirms a task worktree when the porcelain listing exceeds 256 KiB, and still rejects forged pointers', async () => {

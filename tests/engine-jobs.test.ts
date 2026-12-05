@@ -1,8 +1,12 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { ProviderStatus, WorkspaceState } from '../src/lib/types.ts';
 import { WorkspaceEngine } from '../server/engine.ts';
+import { runCommand } from '../server/providers.ts';
 import type { PersistedWorkspace, WorkspaceStore } from '../server/store.ts';
 import { fixture, now, task, waitFor } from './helpers/engine-fixture.ts';
 
@@ -153,4 +157,19 @@ test('a restart with continuous inspection on records no checkpoint for the re-a
       assert.equal((await store.load()).live.runtime.nextCycleAt, scheduled, 'the new schedule is saved');
     } finally { await restarted.close(); }
   }
+});
+
+test('closing the workspace kills a provider’s group members that ignore SIGTERM before it returns', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-engine-kill-')), pidFile = join(directory, 'helper.pid');
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  // A real child process group: the CLI stand-in leaves a helper that ignores SIGTERM and writes to no pipe, then keeps working.
+  const { engine } = await fixture(t, { tasks: [task('first', { status: 'queued' })], run: (input) => runCommand('sh', ['-c', '(trap "" TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo "$!" > "$1"; sleep 30', 'sh', pidFile], { signal: input.signal, timeoutMs: 10_000 }) });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  let helper = 0; const deadline = Date.now() + 5000;
+  while (!(helper = Number(await readFile(pidFile, 'utf8').catch(() => '')))) { if (Date.now() >= deadline) throw new Error('The helper did not start.'); await new Promise((resolve) => setTimeout(resolve, 20)); }
+  await engine.close();
+  // Well within the 1 s escalation, which the process could otherwise exit before. A killed orphan can stay a zombie when no init reaps it.
+  let state = ''; const killedBy = Date.now() + 300;
+  do { state = (await runCommand('ps', ['-o', 'stat=', '-p', String(helper)], { timeoutMs: 5000 })).stdout.trim(); } while (state && !state.startsWith('Z') && Date.now() < killedBy);
+  assert.ok(!state || state.startsWith('Z'), `the helper is still running: ${state}`);
 });

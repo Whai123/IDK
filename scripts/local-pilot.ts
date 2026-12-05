@@ -8,7 +8,7 @@ import { ActionError, WorkspaceEngine } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { createWorkspaceServer } from '../server/index.ts';
 import { inspectRepository } from '../server/inspector.ts';
-import { checkProviders, runCommand, runProviderTask } from '../server/providers.ts';
+import { checkProviders, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
 import type { CommandRunner } from '../server/providers.ts';
 import { WorkspaceStore } from '../server/store.ts';
 import { removeTaskWorktree } from '../server/worktrees.ts';
@@ -141,6 +141,8 @@ export async function launchLocalPilot(options: PilotOptions): Promise<PilotResu
     app?.closeStreams(); app?.server.close();
     await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: false, autoInspect: false, paused: true } }).catch(() => {});
     await engine.close();
+    // engine.close() settles pending SIGKILL escalations too, but returns at once if the pilot already closed it; the pilot exits after this.
+    await settleProviderKills();
   })();
   try {
     await engine.dispatch({ type: 'connect_repo', path: readiness.repoPath, mission: PILOT_MISSION });

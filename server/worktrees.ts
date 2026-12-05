@@ -2,7 +2,7 @@ import { lstat, realpath, rmdir, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname } from 'node:path';
 import { ArtifactError, retainedWorktree } from './artifacts.ts';
-import { runCommand } from './providers.ts';
+import { gitPath, runCommand } from './providers.ts';
 import type { CommandRunner } from './providers.ts';
 
 export interface WorktreeRemoval {
@@ -41,7 +41,7 @@ export async function removeTaskWorktree(input: { repoPath: string; workspacePat
     try { root = await runner('git', ['-c', 'core.fsmonitor=false', 'rev-parse', '--show-toplevel'], { cwd: checkout, timeoutMs: 6000, outputLimitBytes: 8192 }); }
     catch { throw new ArtifactError('Native Git is unavailable on this server. The missing worktree’s record was not cleared.', 503); }
     // Prune only the connected checkout's own registrations, never those of a repository that merely encloses the path.
-    if (root.exitCode !== 0 || root.timedOut || root.interrupted || root.truncated || await realpath(root.stdout.trim()).catch(() => null) !== checkout) throw new ArtifactError('The connected repository is no longer a Git checkout. The missing worktree’s record was not cleared.', 409);
+    if (root.exitCode !== 0 || root.timedOut || root.interrupted || root.truncated || await realpath(gitPath(root.stdout)).catch(() => null) !== checkout) throw new ArtifactError('The connected repository is no longer a Git checkout. The missing worktree’s record was not cleared.', 409);
     return { workspacePath: input.workspacePath, removedDirectory: null, pruned: await prune(checkout, runner), missing: true };
   }
   const { repo, workspace } = await retainedWorktree(input.repoPath, input.workspacePath, runner);

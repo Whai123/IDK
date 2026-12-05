@@ -9,6 +9,7 @@ import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 import { HANDOFF_WORKTREE, sharedWorktreeTasks, worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 import { fenceToReopen } from '../src/lib/code-fences.ts';
+import { settleProviderKills } from './providers.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
@@ -614,6 +615,8 @@ export class WorkspaceEngine {
       await this.persist('shutdown', 'Workspace server closed', job ? 'A provider job was interrupted; review retained output before resuming.' : 'Server closed without an active provider job. No provider completion is implied.', [this.data.activeMode]); this.emit();
     });
     if (job?.promise) await Promise.race([job.promise, new Promise<void>((resolve) => { const timer = setTimeout(resolve, 5000); timer.unref(); })]);
+    // The process may exit before a pending 1 s SIGKILL escalation fires; finish it so provider group members that ignore SIGTERM do not outlive the server.
+    await settleProviderKills();
     this.listeners.clear();
   }
 }

@@ -4,6 +4,7 @@ import { lstat, mkdtemp, open, readdir, realpath, rmdir, stat } from 'node:fs/pr
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import type { Agent, Decision, Evidence, Message, ProviderId, ProviderStatus, Task } from '../src/lib/types.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 
@@ -42,6 +43,24 @@ function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
   return result;
 }
 
+// How long a command whose process has exited still waits for output, in case something it left behind holds its pipes open.
+const EXIT_OUTPUT_GRACE_MS = 250;
+
+// Process groups sent SIGTERM, by group id, with the timer that SIGKILLs them 1 s later. The timers are unref'd, so a server or pilot that is
+// shutting down calls settleProviderKills() rather than exiting before they fire.
+const pendingGroupKills = new Map<number, ReturnType<typeof setTimeout>>();
+
+function killGroup(pgid: number): void {
+  clearTimeout(pendingGroupKills.get(pgid));
+  pendingGroupKills.delete(pgid);
+  try { process.kill(-pgid, 'SIGKILL'); } catch { /* The whole group has exited. */ }
+}
+
+/** SIGKILLs every process group runCommand sent SIGTERM whose 1 s escalation is still pending, at once. Await it before the process exits. */
+export async function settleProviderKills(): Promise<void> {
+  for (const pgid of [...pendingGroupKills.keys()]) killGroup(pgid);
+}
+
 /** Native processes only: no shell interpolation, bounded output, and cancellable process groups. */
 export const runCommand: CommandRunner = (command, args, options = {}) => new Promise((resolve, reject) => {
   if (options.signal?.aborted) {
@@ -49,21 +68,29 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
     return;
   }
   const limit = options.outputLimitBytes ?? 4 * 1024 * 1024;
-  const child = spawn(command, args, { cwd: options.cwd, env: childEnvironment(options.env), shell: false, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'] });
-  let stdout = '', stderr = '', bytes = 0, interrupted = false, timedOut = false, truncated = false;
-  let killTimer: ReturnType<typeof setTimeout> | undefined;
-  const kill = (force = false) => {
-    if (child.pid && process.platform !== 'win32') {
-      try { process.kill(-child.pid, force ? 'SIGKILL' : 'SIGTERM'); } catch { /* Already exited. */ }
-    } else { child.kill(force ? 'SIGKILL' : 'SIGTERM'); }
-    if (!force && !killTimer) {
-      killTimer = setTimeout(() => kill(true), 1000);
-      killTimer.unref();
+  // On POSIX the child leads a new process group whose id is its pid. That group is the only one this ever signals.
+  const grouped = process.platform !== 'win32';
+  const child = spawn(command, args, { cwd: options.cwd, env: childEnvironment(options.env), shell: false, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'] });
+  // One decoder per stream keeps a multi-byte character that straddles two pipe reads intact.
+  const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+  let stdout = '', stderr = '', bytes = 0, interrupted = false, timedOut = false, truncated = false, exitCode: number | null = null, settled = false;
+  let killTimer: ReturnType<typeof setTimeout> | undefined, graceTimer: ReturnType<typeof setTimeout> | undefined;
+  const kill = () => {
+    if (grouped && child.pid) {
+      const pgid = child.pid;
+      try { process.kill(-pgid, 'SIGTERM'); } catch { return; /* Nothing is left in the group. */ }
+      if (!pendingGroupKills.has(pgid)) {
+        const timer = setTimeout(() => killGroup(pgid), 1000);
+        timer.unref(); pendingGroupKills.set(pgid, timer);
+      }
+    } else {
+      child.kill('SIGTERM');
+      if (!killTimer) { killTimer = setTimeout(() => child.kill('SIGKILL'), 1000); killTimer.unref(); }
     }
   };
   const collect = (channel: 'stdout' | 'stderr', chunk: Buffer) => {
     const available = Math.max(0, limit - bytes);
-    const piece = chunk.subarray(0, available).toString('utf8');
+    const piece = decoders[channel].write(chunk.subarray(0, available));
     bytes += Math.min(chunk.length, available);
     if (channel === 'stdout') stdout += piece; else stderr += piece;
     if (chunk.length > available) { truncated = true; kill(); }
@@ -74,17 +101,37 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
   options.signal?.addEventListener('abort', abort, { once: true });
   const timeout = setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs ?? 120_000);
   timeout.unref();
+  // A pending group kill is never cancelled: descendants can outlive the CLI, whatever its exit.
   const cleanup = () => {
-    clearTimeout(timeout);
-    // Keep the final group kill scheduled after cancellation: descendants can outlive the CLI.
-    if (killTimer && !interrupted && !timedOut && !truncated) clearTimeout(killTimer);
+    settled = true;
+    clearTimeout(timeout); clearTimeout(graceTimer);
     options.signal?.removeEventListener('abort', abort);
   };
-  child.on('error', error => { cleanup(); reject(error); });
-  child.on('close', exitCode => { cleanup(); resolve({ exitCode, stdout, stderr, interrupted, timedOut, truncated }); });
+  const finish = () => {
+    if (settled) return;
+    cleanup();
+    // A cut at the output cap can end inside a character; keep whole characters only, so the result stays within the byte cap.
+    if (!truncated) { stdout += decoders.stdout.end(); stderr += decoders.stderr.end(); }
+    resolve({ exitCode, stdout, stderr, interrupted, timedOut, truncated });
+  };
+  child.on('error', error => { if (settled) return; cleanup(); reject(error); });
+  child.on('exit', code => {
+    exitCode = code;
+    // Whatever the CLI left in its group, such as a backgrounded writer or server, must not keep running or changing the worktree after this
+    // command's evidence is recorded: SIGTERM it now and SIGKILL it 1 s later, on every exit.
+    if (grouped) kill();
+    // Something outside the group can still hold the pipes open. Read for a short grace period (and one more poll), then stop reading.
+    graceTimer = setTimeout(() => setImmediate(() => { child.stdout.destroy(); child.stderr.destroy(); finish(); }), EXIT_OUTPUT_GRACE_MS);
+  });
+  child.on('close', code => { exitCode = code; finish(); });
   child.stdin.on('error', () => { /* The process may exit before consuming its prompt. */ });
   child.stdin.end(options.input ?? '');
 });
+
+/** A path git printed on its own line, such as rev-parse output. Only the newline git appends is removed: a directory name can end in whitespace. */
+export function gitPath(stdout: string): string {
+  return stdout.replace(/\r?\n$/, '');
+}
 
 function missingPath(error: unknown): error is NodeJS.ErrnoException {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
@@ -252,19 +299,32 @@ function finalReport(stdout: string, provider: ProviderId): { status: 'completed
   } catch { return null; }
 }
 
+const MAX_COMMAND_EVIDENCE = 50;
+const MAX_FAILED_COMMAND_EVIDENCE = 20;
+
 function commandEvidence(stdout: string): Evidence[] {
-  const result: Evidence[] = [];
+  const commands: Array<{ exitCode: number; detail: string }> = [];
   for (const line of stdout.split('\n')) {
-    if (result.length >= 50) break;
     try {
       const event = JSON.parse(line) as { type?: string; item?: { type?: string; command?: unknown; exit_code?: unknown; aggregated_output?: unknown } };
       if (event.type !== 'item.completed' || event.item?.type !== 'command_execution' || typeof event.item.exit_code !== 'number') continue;
       const command = typeof event.item.command === 'string' ? event.item.command.slice(0, 2000) : 'Native CLI command';
       const output = typeof event.item.aggregated_output === 'string' ? event.item.aggregated_output.slice(0, 8000) : '';
-      result.push(evidence(`Command exited ${event.item.exit_code}`, `${command}\nExit code: ${event.item.exit_code}\n${output}`, 'command'));
+      commands.push({ exitCode: event.item.exit_code, detail: `${command}\nExit code: ${event.item.exit_code}\n${output}` });
     } catch { /* Non-JSON and incomplete events are only retained as agent output. */ }
   }
+  // A long session's verification commands come last, so keep the latest failures, then the latest commands, in their original order.
+  const kept = new Set<number>();
+  for (let index = commands.length - 1; index >= 0 && kept.size < MAX_FAILED_COMMAND_EVIDENCE; index--) if (commands[index].exitCode !== 0) kept.add(index);
+  for (let index = commands.length - 1; index >= 0 && kept.size < MAX_COMMAND_EVIDENCE; index--) kept.add(index);
+  const result = commands.flatMap((command, index) => kept.has(index) ? [evidence(`Command exited ${command.exitCode}`, command.detail, 'command')] : []);
+  if (kept.size < commands.length) result.push(evidence('Command events omitted', `${commands.length - kept.size} of ${commands.length} command events omitted from this list; the latest failures and the latest commands were kept. The native job output in the task artifact, which is also bounded, may show the rest.`, 'command'));
   return result;
+}
+
+/** Exited 0, or was stopped by runCommand's own output cap (exit code null, truncated), so its output is a usable partial result. */
+export function completeOrCapped(result: CommandResult): boolean {
+  return !result.timedOut && !result.interrupted && (result.exitCode === 0 || (!!result.truncated && result.exitCode === null));
 }
 
 // A small regular file (never a symlink), or null.
@@ -411,7 +471,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     let baseRevision = revision.stdout.trim();
     const originalCommon = await runner('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], gitOptions);
     if (originalCommon.exitCode !== 0 || originalCommon.truncated) return failure('Could not locate the repository’s Git directory. Inspect the repository before starting a provider task.');
-    const commonDir = await realpath(originalCommon.stdout.trim());
+    const commonDir = await realpath(gitPath(originalCommon.stdout));
     // Every git command the server runs in the worktree names the gitdir registered for it here, never one its .git file names (see explicitWorktree).
     let gitDir: string | null;
     if (input.upstreamWorkspacePath) {
@@ -457,10 +517,13 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     if (report) records.push(evidence('Agent final report', `${report.status}: ${report.summary}`, 'report', 'agent'));
     // Inspect changes even after an interrupted provider run, retaining partial work for review.
     const diff = await worktreeGit(runner, gitDir, workspacePath!, WORKTREE_DIFF, { outputLimitBytes: 1024 * 1024 });
-    if (diff.exitCode === 0) records.push(evidence('Tracked file diff', diff.stdout ? `${diff.stdout}${diff.truncated ? '\n[Diff truncated; inspect the retained worktree.]' : ''}` : 'No tracked file changes.', 'diff'));
+    if (completeOrCapped(diff)) records.push(evidence('Tracked file diff', diff.stdout ? `${diff.stdout}${diff.truncated ? '\n[Diff truncated; inspect the retained worktree.]' : ''}` : 'No tracked file changes.', 'diff'));
     else records.push(evidence('Diff inspection failed', `git diff exited ${diff.exitCode ?? 'without an exit code'}. Inspect the retained worktree.`, 'command'));
     const untracked = await worktreeGit(runner, gitDir, workspacePath!, WORKTREE_UNTRACKED, { outputLimitBytes: 65_536 });
-    if (untracked.exitCode === 0 && untracked.stdout) records.push(evidence('New files in retained worktree', `${untracked.stdout.split('\0').filter(Boolean).slice(0, 100).join('\n')}${untracked.truncated ? '\n[File listing truncated.]' : ''}\nNew file contents remain in the worktree; tracked diff does not include them.`, 'file'));
+    const newFiles = untracked.stdout.split('\0');
+    // A listing cut at the cap ends in a partial name.
+    if (untracked.truncated) newFiles.pop();
+    if (completeOrCapped(untracked) && newFiles.some(Boolean)) records.push(evidence('New files in retained worktree', `${newFiles.filter(Boolean).slice(0, 100).join('\n')}${untracked.truncated ? '\n[File listing truncated.]' : ''}\nNew file contents remain in the worktree; tracked diff does not include them.`, 'file'));
     const identityChanged = await smallFile(join(workspacePath!, '.git')) !== pointer;
     if (identityChanged) records.push(evidence('Worktree Git identity changed', `The worktree's .git file changed during this task; before the run it read:\n${pointer.trim()}\nThe server ignored the changed file: the diff and new-file listing above come from the registered Git directory ${gitDir}. Treat the worktree as changed and review its .git file before using it.`, 'command'));
     const submodules = await populatedSubmodules(runner, gitDir, workspacePath!);

@@ -2,7 +2,7 @@ import { open, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import type { DepartmentId, Evidence, Priority } from '../src/lib/types.ts';
-import { runCommand } from './providers.ts';
+import { gitPath, runCommand } from './providers.ts';
 
 export interface InspectionFinding {
   key: string;
@@ -58,7 +58,7 @@ export async function inspectRepository(repoPath: string): Promise<InspectionRes
   if (!(await stat(root)).isDirectory()) throw new Error('Repository path must be a directory.');
   const git = await runCommand('git', ['rev-parse', '--show-toplevel'], { cwd: root, timeoutMs: 5000, outputLimitBytes: 8192 });
   if (git.exitCode !== 0) throw new Error('This directory is not a Git repository. Initialize or clone a repository first.');
-  const canonicalGitRoot = await realpath(git.stdout.trim());
+  const canonicalGitRoot = await realpath(gitPath(git.stdout));
   if (canonicalGitRoot !== root) throw new Error('Connect the repository root, rather than a subdirectory.');
   const status = await runCommand('git', ['-c', 'core.fsmonitor=false', 'status', '--short', '--untracked-files=normal'], { cwd: root, timeoutMs: 5000, outputLimitBytes: 65_536 });
   if (status.exitCode !== 0 || status.truncated || status.timedOut) throw new Error('Could not obtain a bounded Git status for this repository.');

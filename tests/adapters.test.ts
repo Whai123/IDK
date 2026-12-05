@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { access, lstat, mkdtemp, readdir, readFile, readlink, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
-import { checkProviders, runCommand, runProviderTask } from '../server/providers.ts';
+import { checkProviders, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
 import type { CommandRunner, ProviderTaskInput, ProviderTaskResult } from '../server/providers.ts';
 import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
 
@@ -49,6 +50,27 @@ async function withTemporaryDirectory(work: (temporary: string) => Promise<void>
   try { await work(temporary); } finally {
     if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
     await rm(temporary, { recursive: true, force: true });
+  }
+}
+
+// Exited (within waitMs), including a zombie no process reaps (a container's init may never reap orphans).
+async function processGone(pid: number, waitMs = 0): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  for (;;) {
+    const listed = await runCommand('ps', ['-o', 'stat=', '-p', String(pid)], { timeoutMs: 5000 });
+    if (listed.exitCode !== 0 || !listed.stdout.trim() || listed.stdout.trim().startsWith('Z')) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+async function waitForPid(file: string): Promise<number> {
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    const pid = Number(await readFile(file, 'utf8').catch(() => ''));
+    if (pid > 0) return pid;
+    if (Date.now() >= deadline) throw new Error(`No process id was written to ${file}.`);
+    await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
 
@@ -336,6 +358,144 @@ test('native subprocess output limit stops runaway output', async () => {
   const result = await runCommand(process.execPath, ['-e', 'process.stdout.write("x".repeat(100000)); setInterval(() => {}, 1000)'], { outputLimitBytes: 1024, timeoutMs: 3000 });
   assert.equal(result.truncated, true);
   assert.ok(Buffer.byteLength(result.stdout + result.stderr) <= 1024);
+});
+
+test('multi-byte output split across pipe reads is decoded byte for byte, the same on every run', async () => {
+  // About 230 KB per stream of 2-, 3- and 4-byte characters, written in odd-sized slices so characters straddle pipe reads.
+  const unit = 'สวัสดี ทดสอบ — “quotes” é ✓ 😀\n', expected = unit.repeat(5000);
+  const script = `const data = Buffer.from(${JSON.stringify(unit)}.repeat(5000)); let offset = 0;
+    const next = () => { if (offset >= data.length) return; const end = Math.min(data.length, offset + 4099); process.stdout.write(data.subarray(offset, end)); process.stderr.write(data.subarray(offset, end)); offset = end; setImmediate(next); };
+    next();`;
+  const hashes = new Set<string>();
+  for (let run = 0; run < 5; run++) {
+    const result = await runCommand(process.execPath, ['-e', script], { timeoutMs: 10_000 });
+    assert.equal(result.exitCode, 0); assert.equal(result.truncated, false);
+    assert.equal(result.stdout.includes('�'), false, `run ${run} has no replacement characters`);
+    assert.ok(result.stdout === expected && result.stderr === expected, `run ${run} matches the bytes written`);
+    hashes.add(createHash('sha256').update(result.stdout).digest('hex'));
+  }
+  assert.equal(hashes.size, 1, 'identical output hashes identically');
+});
+
+test('an output cap that cuts a multi-byte character keeps only whole characters within the byte limit', async () => {
+  const result = await runCommand(process.execPath, ['-e', 'process.stdout.write("ก".repeat(2000))'], { outputLimitBytes: 1000, timeoutMs: 5000 });
+  assert.equal(result.truncated, true);
+  assert.equal(result.stdout, 'ก'.repeat(333));
+  assert.ok(Buffer.byteLength(result.stdout + result.stderr) <= 1000);
+});
+
+test('a process the CLI leaves in its process group is stopped once the CLI exits normally', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-adapter-linger-')), marker = join(directory, 'README.md');
+  try {
+    // As an agent shell's `nohup cmd &` would: the writer detaches its output and outlives the CLI, which exits 0.
+    const result = await runCommand('sh', ['-c', 'nohup sh -c \'sleep 0.5; echo "added after review" >> "$1"\' sh "$1" >/dev/null 2>&1 & echo done', 'sh', marker], { timeoutMs: 5000 });
+    assert.equal(result.exitCode, 0); assert.equal(result.stdout, 'done\n');
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    assert.equal(await access(marker).then(() => true, () => false), false, 'the leftover writer did not change the directory after the command finished');
+  } finally { await settleProviderKills(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('a leftover process that holds stdout open and ignores SIGTERM cannot keep a finished command open until its timeout', async () => {
+  const started = Date.now();
+  const result = await runCommand('sh', ['-c', '(trap "" TERM; exec sleep 30) & echo "$!"'], { timeoutMs: 4000 });
+  const elapsed = Date.now() - started, holder = Number(result.stdout.trim());
+  try {
+    assert.equal(result.timedOut, false); assert.equal(result.exitCode, 0); assert.ok(holder > 0, result.stdout);
+    assert.ok(elapsed < 2000, `resolved ${elapsed} ms after starting`);
+    await settleProviderKills();
+    assert.equal(await processGone(holder, 300), true, 'the holder was killed');
+  } finally { await settleProviderKills(); }
+});
+
+test('settling provider kills SIGKILLs a cancelled CLI’s group members that ignore SIGTERM at once', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-adapter-settle-')), pidFile = join(directory, 'helper.pid');
+  const controller = new AbortController();
+  try {
+    // The helper ignores SIGTERM and detaches its output, like a backgrounded server writing to a log.
+    const running = runCommand('sh', ['-c', '(trap "" TERM; exec sleep 30) </dev/null >/dev/null 2>&1 & echo "$!" > "$1"; sleep 30', 'sh', pidFile], { signal: controller.signal, timeoutMs: 10_000 });
+    const helper = await waitForPid(pidFile);
+    controller.abort();
+    const result = await running;
+    assert.equal(result.interrupted, true);
+    assert.equal(await processGone(helper), false, 'SIGTERM alone leaves the helper running');
+    await settleProviderKills();
+    assert.equal(await processGone(helper, 300), true, 'the helper is killed without waiting for the 1 s escalation');
+  } finally { await settleProviderKills(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test('new-file evidence survives a listing over its cap without a partial name, and a diff over its cap is recorded as truncated', async () => {
+  const path = await repository(true);
+  let result: ProviderTaskResult | undefined;
+  // Paths long enough that fewer than 100 fit in the 64 KiB listing, as a dependency cache in an unignored directory produces.
+  const prefix = `deps/${'a'.repeat(250)}/${'b'.repeat(250)}/${'c'.repeat(200)}`;
+  const names = Array.from({ length: 1000 }, (_, index) => `${prefix}/file-${index}.txt`);
+  try {
+    const runner = providerRunner(async (_command, _args, options) => {
+      await mkdir(join(options!.cwd!, prefix), { recursive: true });
+      for (let index = 0; index < names.length; index += 200) await Promise.all(names.slice(index, index + 200).map(name => writeFile(join(options!.cwd!, name), 'x')));
+      await writeFile(join(options!.cwd!, 'README.md'), `# Large rewrite\n${'A long generated line of documentation.\n'.repeat(40_000)}`);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    });
+    result = await runProviderTask(input(path, runner));
+    const listing = result.evidence?.find(item => item.label === 'New files in retained worktree');
+    assert.ok(listing, 'the new-file evidence is recorded');
+    const lines = listing.detail.split('\n'), marker = lines.indexOf('[File listing truncated.]');
+    assert.ok(marker > 0 && marker < 100, listing.detail.slice(0, 200));
+    for (const name of lines.slice(0, marker)) assert.ok(names.includes(name), `listed a complete name: ${name.slice(-40)}`);
+    const diff = result.evidence?.find(item => item.label === 'Tracked file diff');
+    assert.ok(diff, 'the truncated tracked diff is recorded');
+    assert.match(diff.detail, /\[Diff truncated; inspect the retained worktree\.\]$/);
+    assert.ok(!result.evidence?.some(item => item.label === 'Diff inspection failed'));
+    assert.equal(result.worktreeChanged, true);
+  } finally { await cleanup(path, result); }
+});
+
+test('per-command evidence keeps the failed and final commands of a long session and notes what it omitted', async () => {
+  const path = await repository(true);
+  let result: ProviderTaskResult | undefined;
+  try {
+    const command = (text: string, exitCode: number) => JSON.stringify({ type: 'item.completed', item: { type: 'command_execution', command: text, exit_code: exitCode, aggregated_output: `${text} output` } });
+    const reads = Array.from({ length: 60 }, (_, index) => `sed -n ${index}p src/main.ts`);
+    const events = [command('git status', 128), ...reads.map(text => command(text, 0)), command('npm test', 1), command('npm run build', 2)];
+    const final = JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: JSON.stringify({ status: 'completed', summary: 'All checks pass.' }) } });
+    result = await runProviderTask(input(path, providerRunner(async () => ({ exitCode: 0, stdout: [...events, final].join('\n') + '\n', stderr: '' }))));
+    const recorded = result.evidence!.filter(item => item.label.startsWith('Command exited')).map(item => item.detail.split('\n')[0]);
+    assert.deepEqual(recorded, ['git status', ...reads.slice(13), 'npm test', 'npm run build'], 'failures and the latest commands, in their original order');
+    const note = result.evidence!.find(item => item.label === 'Command events omitted');
+    assert.equal(note?.source, 'observed'); assert.equal(note?.kind, 'command');
+    assert.match(note?.detail ?? '', /^13 of 63 command events omitted/);
+    const short = await runProviderTask({ ...input(path, providerRunner(async () => ({ exitCode: 0, stdout: events.slice(0, 50).join('\n') + '\n', stderr: '' }))), upstreamWorkspacePath: result.workspacePath });
+    assert.equal(short.evidence!.filter(item => item.label.startsWith('Command exited')).length, 50);
+    assert.ok(!short.evidence!.some(item => item.label === 'Command events omitted'), 'nothing omitted, no note');
+  } finally { await cleanup(path, result); }
+});
+
+test('a repository whose path ends in whitespace can be inspected and its worktrees inherited', async () => {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'startup-adapter-space-')));
+  let result: ProviderTaskResult | undefined;
+  try {
+    const commit = async (repo: string, extra: string[] = []) => {
+      await mkdir(repo, { recursive: true });
+      assert.equal((await runCommand('git', ['init', '-q', ...extra], { cwd: repo })).exitCode, 0);
+      await writeFile(join(repo, 'README.md'), '# Test project\n\nA small fixture whose directory name ends in whitespace.\n');
+      assert.equal((await runCommand('git', ['add', 'README.md'], { cwd: repo })).exitCode, 0);
+      assert.equal((await runCommand('git', ['-c', 'user.name=Adapter Test', '-c', 'user.email=adapter@example.test', 'commit', '-qm', 'Fixture'], { cwd: repo })).exitCode, 0);
+    };
+    const spaced = join(parent, 'My Project '), sibling = join(parent, 'Sib '), separate = join(parent, 'separate');
+    await commit(spaced); await mkdir(join(parent, 'Sib')); await commit(sibling);
+    assert.equal((await inspectRepository(spaced)).repoPath, spaced);
+    assert.equal((await inspectRepository(sibling)).repoPath, sibling, 'not refused as a subdirectory of its trimmed sibling');
+    // A Git directory whose path ends in whitespace is the repository's common dir, which an inherited worktree must share.
+    await commit(separate, ['--separate-git-dir', join(parent, 'store ')]);
+    const runner = providerRunner(async () => ({ exitCode: 0, stdout: '', stderr: '' }));
+    result = await runProviderTask(input(separate, runner));
+    assert.ok(result.workspacePath, result.error);
+    const inherited = await runProviderTask({ ...input(separate, runner), upstreamWorkspacePath: result.workspacePath });
+    assert.equal(inherited.error, undefined); assert.equal(inherited.workspacePath, result.workspacePath);
+  } finally {
+    if (result?.workspacePath) { await runCommand('git', ['worktree', 'remove', '--force', result.workspacePath], { cwd: join(parent, 'separate') }); await rm(dirname(result.workspacePath), { recursive: true, force: true }); }
+    await rm(parent, { recursive: true, force: true });
+  }
 });
 
 test('a failed worktree add reports no workspace path for a worktree that does not exist', async () => {

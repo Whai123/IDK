@@ -15,8 +15,8 @@ const exists = (path: string) => access(path).then(() => true, () => false);
 function status(expected: number) { return (error: unknown) => error instanceof ArtifactError && error.status === expected; }
 
 // A real repository with worktrees created the way runProviderTask creates them: mkdtemp(tmpdir()/startup-team-task-)/workspace.
-async function fixture() {
-  const directory = await mkdtemp(join(tmpdir(), 'startup-worktrees-test-')), repo = join(directory, 'repo');
+async function fixture(repoName = 'repo') {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-worktrees-test-')), repo = join(directory, repoName);
   await mkdir(repo);
   const git = async (args: string[], cwd = repo) => {
     const result = await runCommand('git', args, { cwd, timeoutMs: 5000 });
@@ -127,6 +127,18 @@ test('a missing worktree is told apart from a missing or non-Git repository, and
     assert.equal(app.calls.some(call => call.args.includes('remove') || call.args.includes('prune')), false);
     await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath: missing }, async () => { throw new Error('Fixture spawn failure'); }), status(503));
     assert.equal((await removeTaskWorktree({ repoPath: app.repo, workspacePath: missing }, app.recording)).missing, true);
+  } finally { await app.close(); }
+});
+
+test('a connected repository whose path ends in whitespace can remove its worktrees, present or already missing', async () => {
+  const app = await fixture('My Project ');
+  try {
+    const workspace = await app.taskWorktree(), gone = await app.taskWorktree();
+    await rm(dirname(gone), { recursive: true, force: true });
+    assert.deepEqual(await removeTaskWorktree({ repoPath: app.repo, workspacePath: gone }), { workspacePath: gone, removedDirectory: null, pruned: true, missing: true });
+    const canonical = await realpath(workspace);
+    assert.deepEqual(await removeTaskWorktree({ repoPath: app.repo, workspacePath: workspace }), { workspacePath: canonical, removedDirectory: dirname(canonical), pruned: true, missing: false });
+    assert.deepEqual(await app.listed(), [await realpath(app.repo)]);
   } finally { await app.close(); }
 });
 

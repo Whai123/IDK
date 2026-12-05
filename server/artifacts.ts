@@ -2,7 +2,7 @@ import { lstat, open, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, win32 } from 'node:path';
 import type { TaskFile, TaskFileResponse, TaskFilesResponse, WorkspaceState } from '../src/lib/types.ts';
-import { explicitWorktree, registeredGitDir, runCommand } from './providers.ts';
+import { completeOrCapped, explicitWorktree, gitPath, registeredGitDir, runCommand } from './providers.ts';
 import type { CommandRunner } from './providers.ts';
 
 const MAX_FILES = 200;
@@ -41,11 +41,13 @@ function language(path: string): string | null {
   return /(?:^|\/)(readme|license|licence|dockerfile|makefile|\.gitignore|\.gitattributes)$/i.test(path) ? 'text' : null;
 }
 
-async function git(runner: CommandRunner, cwd: string, args: string[], outputLimitBytes = MAX_LIST_BYTES, timeoutMs = 6000) {
+// With partial, output that runCommand's own cap cut short (and stopped Git for) is returned with truncated set; only a caller that drops the
+// last, partial entry and reports the truncation passes it. Identity and registration checks never do.
+async function git(runner: CommandRunner, cwd: string, args: string[], outputLimitBytes = MAX_LIST_BYTES, timeoutMs = 6000, partial = false) {
   let result;
   try { result = await runner('git', ['-c', 'core.fsmonitor=false', ...args], { cwd, timeoutMs, outputLimitBytes }); }
   catch { throw new ArtifactError('Native Git inspection is unavailable on this server.', 503); }
-  if (result.exitCode !== 0 || result.timedOut || result.interrupted) throw new ArtifactError('Could not inspect the retained Git worktree. Check that it still exists and belongs to the connected repository.', 409);
+  if (partial ? !completeOrCapped(result) : result.exitCode !== 0 || result.timedOut || result.interrupted) throw new ArtifactError('Could not inspect the retained Git worktree. Check that it still exists and belongs to the connected repository.', 409);
   return result;
 }
 
@@ -77,8 +79,8 @@ export async function retainedWorktree(repoPath: string, workspacePath: string, 
   const workspaceCommon = await git(runner, workspace, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 8192);
   if ([repoRoot, workspaceRoot, repoCommon, workspaceCommon].some(result => result.truncated)) throw new ArtifactError('Git worktree identity exceeded the inspection limit.', 409);
   try {
-    common = await realpath(repoCommon.stdout.trim());
-    if (await realpath(repoRoot.stdout.trim()) !== repo || await realpath(workspaceRoot.stdout.trim()) !== workspace || common !== await realpath(workspaceCommon.stdout.trim())) throw new ArtifactError('The task worktree does not belong to the connected repository.', 403);
+    common = await realpath(gitPath(repoCommon.stdout));
+    if (await realpath(gitPath(repoRoot.stdout)) !== repo || await realpath(gitPath(workspaceRoot.stdout)) !== workspace || common !== await realpath(gitPath(workspaceCommon.stdout))) throw new ArtifactError('The task worktree does not belong to the connected repository.', 403);
   } catch (error) { if (error instanceof ArtifactError) throw error; throw new ArtifactError('Could not confirm the retained worktree identity.', 409); }
   // Every retained or stale worktree adds a listing entry, so this listing has its own, much larger bound; a truncated listing still authorizes nothing.
   const registered = await git(runner, repo, ['worktree', 'list', '--porcelain', '-z'], MAX_WORKTREE_LIST_BYTES, 30_000);
@@ -108,8 +110,8 @@ async function canonicalFile(workspace: string, path: string): Promise<string> {
 }
 
 async function inventory(workspace: string, gitDir: string, runner: CommandRunner): Promise<{ files: TaskFile[]; truncated: boolean }> {
-  const changes = await git(runner, workspace, [...explicitWorktree(gitDir, workspace), 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all', '--name-status', '-z', 'HEAD', '--']);
-  const untracked = await git(runner, workspace, [...explicitWorktree(gitDir, workspace), 'ls-files', '--others', '--exclude-standard', '-z']);
+  const changes = await git(runner, workspace, [...explicitWorktree(gitDir, workspace), 'diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all', '--name-status', '-z', 'HEAD', '--'], MAX_LIST_BYTES, 6000, true);
+  const untracked = await git(runner, workspace, [...explicitWorktree(gitDir, workspace), 'ls-files', '--others', '--exclude-standard', '-z'], MAX_LIST_BYTES, 6000, true);
   const candidates = new Map<string, TaskFile['status']>();
   const fields = changes.stdout.split('\0');
   if (changes.truncated || (changes.stdout && !changes.stdout.endsWith('\0'))) fields.pop();
