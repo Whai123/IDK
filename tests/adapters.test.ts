@@ -322,6 +322,35 @@ test('an inherited run never follows a symlink planted at the worktree or its mk
   });
 });
 
+test('a worktree swapped for a symlink after every check, while the server takes its before-snapshot, never gets a CLI started where the symlink leads', async () => {
+  await withTemporaryDirectory(async (temporary) => {
+    const path = await repository(true), founder = join(temporary, 'founder-feature'), launched = join(temporary, 'cli-cwd');
+    assert.equal((await runCommand('git', ['worktree', 'add', '-q', '-b', 'feature', founder], { cwd: path })).exitCode, 0);
+    // The CLI is a real process started with the options the server passes: it records where it runs and writes a file there.
+    const runner = providerRunner((_command, _args, options) => runCommand('sh', ['-c', 'pwd -P >> "$1"; echo agent > agent.txt', 'sh', launched], options));
+    // A leftover process of an earlier run, which can write tmpdir(), swaps the worktree for a symlink to the founder's worktree once the server has
+    // checked it: here, when the server lists untracked files for its before-snapshot, after the identity and .git pointer checks.
+    let swapNext = false;
+    const racing: CommandRunner = async (command, args, options) => {
+      if (swapNext && command === 'git' && args.includes('--others')) { swapNext = false; await rename(options!.cwd!, `${options!.cwd!}-moved`); await symlink(founder, options!.cwd!); }
+      return runner(command, args, options);
+    };
+    const first = await runProviderTask(input(path, runner));
+    assert.equal(first.error, undefined);
+    swapNext = true;
+    const inherited = await runProviderTask({ ...input(path, racing), upstreamWorkspacePath: first.workspacePath, upstreamGitDir: first.workspaceGitDir });
+    swapNext = true;
+    const fresh = await runProviderTask(input(path, racing));
+    for (const result of [inherited, fresh]) {
+      assert.equal(swapNext, false, 'the worktree was swapped');
+      assert.match(result.error ?? '', /no provider was started/i); assert.equal(result.worktreeChanged, true);
+      assert.ok(result.workspacePath && (await lstat(result.workspacePath)).isSymbolicLink());
+    }
+    assert.equal(await readFile(launched, 'utf8'), `${first.workspacePath}\n`, 'only the first run started a CLI');
+    assert.equal(await access(join(founder, 'agent.txt')).then(() => true, () => false), false, 'nothing was written in the founder’s worktree');
+  });
+});
+
 test('accepted predecessor content reaches the next role in a validated retained worktree', async () => {
   const path = await repository(true);
   const foreign = await repository(true);
@@ -413,6 +442,31 @@ test('native subprocess cancellation stops a running process without shell execu
   const result = await running;
   assert.equal(result.interrupted, true);
   assert.equal(result.exitCode, null);
+});
+
+test('a command bound to its exact working directory starts only while that path leads straight to the directory, and keeps the directory it entered', async () => {
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'startup-adapter-cwd-')));
+  try {
+    const own = join(parent, 'own'), other = join(parent, 'other'), link = join(parent, 'link'), alias = join(parent, 'alias');
+    await mkdir(own); await mkdir(other); await symlink(other, link); await symlink(parent, alias);
+    const write = ['-c', 'pwd -P; echo ran > ran.txt'];
+    const ran = await runCommand('sh', write, { cwd: own, exactCwd: true, timeoutMs: 5000 });
+    assert.equal(ran.exitCode, 0); assert.equal(ran.stdout, `${own}\n`); assert.equal(ran.cwdChanged, undefined);
+    // Without the binding, a symlink at the path is followed.
+    assert.equal((await runCommand('sh', ['-c', 'pwd -P'], { cwd: link, timeoutMs: 5000 })).stdout, `${other}\n`);
+    // A symlink at the path, or at a directory above it, leads elsewhere: the command never starts.
+    for (const cwd of [link, join(alias, 'own')]) {
+      const refused = await runCommand('sh', write, { cwd, exactCwd: true, timeoutMs: 5000 });
+      assert.equal(refused.cwdChanged, true, cwd); assert.notEqual(refused.exitCode, 0); assert.equal(refused.stdout, '');
+    }
+    assert.equal(await access(join(other, 'ran.txt')).then(() => true, () => false), false);
+    // Once started, the command stays in the directory it entered when the path is then replaced with a symlink.
+    const swapped = await runCommand('sh', ['-c', 'mv "$1" "$1-moved" && ln -s "$2" "$1" && echo ran > swapped.txt && pwd -P', 'sh', own, other], { cwd: own, exactCwd: true, timeoutMs: 5000 });
+    assert.equal(swapped.stdout, `${own}-moved\n`); assert.equal(await access(join(other, 'swapped.txt')).then(() => true, () => false), false);
+    // The command's own failure is reported as it is.
+    const failed = await runCommand('sh', ['-c', 'echo failed >&2; exit 3'], { cwd: other, exactCwd: true, timeoutMs: 5000 });
+    assert.equal(failed.exitCode, 3); assert.equal(failed.stderr, 'failed\n'); assert.equal(failed.cwdChanged, undefined);
+  } finally { await rm(parent, { recursive: true, force: true }); }
 });
 
 test('native subprocess output limit stops runaway output', async () => {

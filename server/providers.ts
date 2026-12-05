@@ -20,6 +20,10 @@ export interface CommandInput {
   /** Resolve only once nothing is left running in the command's process group: what the command leaves there is SIGTERMed when it exits and
    * SIGKILLed 1 s later. For a command whose effects are inspected as soon as it resolves, such as a provider CLI in a task worktree. */
   settleGroup?: boolean;
+  /** POSIX only: start the command only if `cwd` is, as it starts, the physical path of the directory it names (no symlink anywhere in it), and keep
+   * the command in that directory whatever is later renamed or planted at the path. Spawning resolves `cwd` again, so a path checked earlier can by
+   * then lead through a symlink that another process planted. A command refused this way never starts, and its result has `cwdChanged`. */
+  exactCwd?: boolean;
 }
 
 export interface CommandResult {
@@ -29,6 +33,8 @@ export interface CommandResult {
   interrupted?: boolean;
   timedOut?: boolean;
   truncated?: boolean;
+  /** With exactCwd: `cwd` no longer led straight to its directory when the command was to start, so the command was not run. */
+  cwdChanged?: boolean;
 }
 
 export type CommandRunner = (command: string, args: string[], options?: CommandInput) => Promise<CommandResult>;
@@ -49,6 +55,12 @@ function childEnvironment(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessE
 
 // How long a command whose process has exited still waits for output, in case something it left behind holds its pipes open.
 const EXIT_OUTPUT_GRACE_MS = 250;
+
+// For exactCwd, a POSIX shell changes into the directory itself and execs the command (same process, same group) only if the directory it reached has
+// exactly the given physical path. A process keeps its working directory across renames, so a symlink planted at the path afterwards cannot move the
+// command. A refusal exits with this status and message; a command that happened to exit the same way would be reported as not started.
+const CWD_CHANGED_STATUS = 86, CWD_CHANGED_MESSAGE = 'startup-workspace: the working directory path changed before the command started';
+const EXACT_CWD_SCRIPT = `cd -P -- "$1" 2>/dev/null && [ "$(pwd -P 2>/dev/null)" = "$1" ] || { echo '${CWD_CHANGED_MESSAGE}' >&2; exit ${CWD_CHANGED_STATUS}; }; shift; exec "$@"`;
 
 // Process groups sent SIGTERM, by group id, with the timer that SIGKILLs them 1 s later. The timers are unref'd, so a server or pilot that is
 // shutting down calls settleProviderKills() rather than exiting before they fire.
@@ -96,7 +108,9 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
   const limit = options.outputLimitBytes ?? 4 * 1024 * 1024;
   // On POSIX the child leads a new process group whose id is its pid. That group is the only one this ever signals.
   const grouped = process.platform !== 'win32';
-  const child = spawn(command, args, { cwd: options.cwd, env: childEnvironment(options.env), shell: false, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'] });
+  const exact = grouped && options.exactCwd === true && options.cwd !== undefined;
+  const [file, argv] = exact ? ['/bin/sh', ['-c', EXACT_CWD_SCRIPT, 'sh', options.cwd!, command, ...args]] : [command, args];
+  const child = spawn(file, argv, { cwd: options.cwd, env: childEnvironment(options.env), shell: false, detached: grouped, stdio: ['pipe', 'pipe', 'pipe'] });
   // One decoder per stream keeps a multi-byte character that straddles two pipe reads intact.
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
   let stdout = '', stderr = '', bytes = 0, interrupted = false, timedOut = false, truncated = false, exitCode: number | null = null, settled = false;
@@ -139,7 +153,8 @@ export const runCommand: CommandRunner = (command, args, options = {}) => new Pr
     cleanup();
     // A cut at the output cap can end inside a character; keep whole characters only, so the result stays within the byte cap.
     if (!truncated) { stdout += decoders.stdout.end(); stderr += decoders.stderr.end(); }
-    resolve({ exitCode, stdout, stderr, interrupted, timedOut, truncated });
+    const cwdChanged = exact && exitCode === CWD_CHANGED_STATUS && !stdout && stderr === `${CWD_CHANGED_MESSAGE}\n`;
+    resolve({ exitCode, stdout, stderr, interrupted, timedOut, truncated, ...(cwdChanged ? { cwdChanged } : {}) });
   };
   child.on('error', error => { if (settled) return; cleanup(); reject(error); });
   child.on('exit', code => {
@@ -566,11 +581,15 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     const submodulesBefore = await populatedSubmodules(runner, gitDir, workspacePath!);
     const before = await snapshotWorkspace(workspacePath!, gitDir, runner);
     const result = await runner(input.provider, RUN_ARGS[input.provider], {
+      // The checks above went by path, and a process that can write tmpdir() can still swap the worktree, or its mkdtemp directory, for a symlink to
+      // another worktree before the CLI changes into it: the CLI starts only in the directory at this exact canonical path, and stays there.
+      cwd: workspacePath, exactCwd: true, input: promptFor(input), signal: input.signal,
       // What the CLI leaves in its process group must be gone before the diff, file listing and after snapshot are taken.
-      cwd: workspacePath, input: promptFor(input), signal: input.signal, settleGroup: true,
+      settleGroup: true,
       timeoutMs: Math.min(Math.max(input.timeoutMs ?? 300_000, 1000), 3_600_000),
       outputLimitBytes: Math.min(Math.max(input.outputLimitBytes ?? 4 * 1024 * 1024, 1024), 8 * 1024 * 1024),
     });
+    if (result.cwdChanged) return failure('The task worktree’s path changed just before its provider was to start, for example to a symlink to another directory, so no provider was started. Review the retained worktree.');
     records.push(evidence('Native provider process', `${input.provider} exited ${result.exitCode ?? 'without an exit code'}${result.interrupted ? '; interrupted' : ''}${result.timedOut ? '; timed out' : ''}${result.truncated ? '; output limit reached' : ''}. This records the provider process, not successful tests.`, 'command'));
     records.push(...commandEvidence(result.stdout));
     const report = finalReport(result.stdout, input.provider);
