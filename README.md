@@ -58,7 +58,7 @@ An HTML preview can come from a recorded attachment or an eligible changed HTML 
 
 Checkpoint recording begins when this version opens the workspace. Existing work receives a baseline; earlier activity is not reconstructed as missing historical snapshots. Checkpoints record successful saved changes, provider transitions, and recovery events, with separate sample and live histories.
 
-History retention is bounded. Older checkpoints may be removed, and large historical output can be clipped with visible capture limitations. Returning to the current workspace shows its latest state; viewing a checkpoint does not change current work. Recorded HTML previews retain their captured version rather than reading a newer file during replay.
+History retention is bounded. Older checkpoints may be removed, and large historical output can be clipped with visible capture limitations; a clipped task output keeps its most recent part rather than its beginning. Returning to the current workspace shows its latest state; viewing a checkpoint does not change current work. Recorded HTML previews retain their captured version rather than reading a newer file during replay.
 
 ## Explore the office
 
@@ -70,7 +70,7 @@ Three.js loads when the office view is opened. Rendering uses local bundled asse
 
 ## Connect a repository
 
-Open workspace settings and enter the absolute path to an existing local repository on the machine running the server. The inspector reads bounded project documentation and manifests and records Git observations. It does not run installation scripts or tests. Proposals are based on those observations; marketing impact remains a hypothesis until supported by feedback or analytics.
+Open workspace settings and enter the absolute path to an existing local repository on the machine running the server. The path is used exactly as entered, including any spaces at its start or end. The inspector reads bounded project documentation and manifests and records Git observations. It does not run installation scripts or tests. Proposals are based on those observations; marketing impact remains a hypothesis until supported by feedback or analytics.
 
 Scheduled inspection can revisit the repository while the server is running. Previous proposals, including dismissed ones, are remembered. Pausing the workspace stops new work. Continuous operation requires keeping the server process running.
 
@@ -82,7 +82,9 @@ The adapters use Claude Code and Codex CLIs installed and signed in on the serve
 
 The worker host also needs writable CLI runtime storage and access to the provider's endpoints. Sign-in alone does not prove that a job can start. Run `npm run pilot` for local prerequisite checks; `npm run pilot -- --run` explicitly starts one bounded Codex Engineering task and its independent QA handoff, using provider usage. See the [local pilot guide](docs/LOCAL_PILOT.md) for setup and evidence review.
 
-Sign in using each provider's normal CLI flow, then check its status in settings. Provider execution starts disabled. Enable it when ready to run assigned tasks against the connected repository. Runs are serialized and isolated in Git worktrees; a committed, clean repository is required. Failed or interrupted work stays visible, and outputs are offered for review. Accepting a delivery records review status; it does not merge the worktree into your main branch.
+Sign in using each provider's normal CLI flow, then check its status in settings. Provider execution starts disabled. Enable it when ready to run assigned tasks against the connected repository. Runs are serialized and isolated in Git worktrees; a committed, clean repository is required. Failed or interrupted work stays visible, and outputs are offered for review. If the server stops while a job runs, the task is paused and keeps the worktree it ran in, even after an unclean stop; after one, the task's evidence says so, and you should make sure the provider CLI has stopped before resuming. Accepting a delivery records review status; it does not merge the worktree into your main branch.
+
+Claude Code runs load only your user-level Claude settings. Project settings, hooks and MCP servers committed to the repository are not loaded, and neither are your own user-level MCP servers. Codex runs have not yet been checked for configuration the repository supplies.
 
 Agent reports and recorded command output are separate evidence. An agent's statement that tests passed is not automatically a verified test result. Marketing outputs are drafts; this version does not publish posts, contact leads, or purchase ads.
 
