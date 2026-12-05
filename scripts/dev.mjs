@@ -3,8 +3,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const cwd = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// The API is a single node process with tsx as a loader, not a tsx CLI child: the CLI's signal relay SIGKILLs a server that is busy saving.
 const children = [
-  spawn(process.execPath, ['node_modules/tsx/dist/cli.mjs', 'server/index.ts'], { cwd, stdio: 'inherit', env: process.env }),
+  spawn(process.execPath, ['--import', 'tsx', 'server/index.ts'], { cwd, stdio: 'inherit', env: process.env }),
   spawn(process.execPath, ['node_modules/vite/bin/vite.js'], { cwd, stdio: 'inherit', env: process.env }),
 ];
 

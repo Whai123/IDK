@@ -11,9 +11,9 @@
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "dev:api": "tsx watch server/index.ts",
-    "start": "tsx server/index.ts",
+    "start": "node --import tsx server/index.ts",
     "build": "tsc --noEmit && vite build",
-    "preview": "tsx server/index.ts",
+    "preview": "node --import tsx server/index.ts",
     "pilot": "tsx scripts/local-pilot.ts",
     "test": "tsx --test tests/*.test.ts",
     "test:e2e": "playwright test"
