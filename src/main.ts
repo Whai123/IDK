@@ -119,28 +119,53 @@ function assertState(candidate: unknown): WorkspaceState {
   return s;
 }
 
-// Drafts of settings that belong to one workspace. Sample and Live keep separate settings, so a mode change discards them.
-const workspaceDrafts = ['auto-inspect', 'provider-runs', 'cycle-seconds', 'company-name', 'settings-mission', 'modal-mission', 'repo-path'];
+// Every draft belongs to one workspace's records (settings, teammates, tasks, decisions, conversation), and Sample and Live share seed
+// teammate ids, so a change of workspace discards them all rather than showing (and saving) one workspace's edits in the other.
+function discardDrafts(): void { for (const id of Object.keys(drafts)) delete drafts[id]; }
 
 function adoptLiveState(next: WorkspaceState): void {
-  if (liveState && liveState.mode !== next.mode) workspaceDrafts.forEach(id => delete drafts[id]);
+  if (liveState && liveState.mode !== next.mode) discardDrafts();
   liveState = next;
   if (!checkpoint) state = liveState;
 }
 
-// The busy render disables the focused button, which drops focus to <body>; the response render then has no id to restore.
-// A control in a dialog that has since closed is gone, so focus returns to the control that opened the dialog, as in closeModal().
-function restoreFocus(id: string, fromDialog: boolean): void {
-  if (document.activeElement !== document.body) return;
-  const target = fromDialog && !app.querySelector('dialog') ? returnFocusId : id;
-  if (target) document.getElementById(target)?.focus({ preventScroll: true });
+// render() gives each button without an id a positional id, which names whatever button holds that index after the next render.
+const POSITIONAL_ID = 'workspace-control-';
+
+// Names a control across renders: by its own id or, for a positional id, by the data attributes of it and its ancestors (decision and
+// option, task and action, form, dialog), so a control that is gone is not found instead of being mistaken for another. Only a button
+// with no data attributes of its own (a form's submit button) adds its label; a toggle such as Pause team / Resume team keeps its key.
+function controlKey(control: Element): string {
+  if (!control.id.startsWith(POSITIONAL_ID)) return `#${control.id}`;
+  const data = (el: Element) => el.getAttributeNames().filter(name => name.startsWith('data-')).map(name => `${name}=${el.getAttribute(name)}`);
+  const parts = data(control).length ? [] : [control.textContent?.trim() ?? ''];
+  for (let el: Element | null = control; el && el !== app; el = el.parentElement) parts.push(el.tagName, ...data(el));
+  return JSON.stringify(parts);
 }
 
-async function requestAction(action: WorkspaceAction, clearDrafts: string[] = []): Promise<void> {
+function findControl(key: string): HTMLElement | null {
+  if (key.startsWith('#')) return key.length > 1 ? document.getElementById(key.slice(1)) : null;
+  return Array.from(app.querySelectorAll<HTMLElement>(`[id^="${POSITIONAL_ID}"]`)).find(el => controlKey(el) === key) ?? null;
+}
+
+// The busy render disables the pressed button, which drops focus to <body> or, in a dialog it re-opens, to the dialog's close button,
+// and the response render keeps it there. Focus goes back to the same control when it is still there; one the action removed (its
+// decision resolved, its task moved on) is never replaced by another button. A control in a dialog that has since closed is gone,
+// so focus returns to the control that opened the dialog, as in closeModal().
+function restoreFocus(key: string, fromDialog: boolean): void {
+  const dialog = app.querySelector('dialog');
+  // Focus anywhere else was moved there by the founder while the action ran.
+  if (document.activeElement !== document.body && document.activeElement !== dialog?.querySelector('[data-action=close-modal]')) return;
+  if (fromDialog && !dialog) { document.getElementById(returnFocusId)?.focus({ preventScroll: true }); return; }
+  const control = findControl(key);
+  if (control && (!dialog || dialog.contains(control))) control.focus({ preventScroll: true });
+}
+
+async function requestAction(action: WorkspaceAction, clearDrafts: string[] | 'all' = []): Promise<void> {
   if (busy) return;
   if (replaying()) { toast('Return to live before changing the workspace.', true); return; }
   const focused = document.activeElement as HTMLElement | null;
-  const focusBack = focused?.id ?? '', fromDialog = !!focused?.closest('dialog');
+  const focusBack = focused ? controlKey(focused) : '', fromDialog = !!focused?.closest('dialog');
   busy = true;
   render();
   try {
@@ -148,7 +173,7 @@ async function requestAction(action: WorkspaceAction, clearDrafts: string[] = []
     const payload = await response.json() as ActionResponse & { error?: string; message?: string };
     if (!response.ok) throw new Error(payload.error ?? payload.message ?? 'The action could not be completed.');
     adoptLiveState(assertState(payload.state));
-    clearDrafts.forEach(id => delete drafts[id]);
+    if (clearDrafts === 'all') discardDrafts(); else clearDrafts.forEach(id => delete drafts[id]);
     if ((action.type === 'set_mission' && modal?.kind === 'mission') || action.type === 'update_agent' || action.type === 'add_agent' || action.type === 'create_task') modal = null;
     // An earlier toast's timer must not dismiss a server notice, which stays until dismissed or replaced.
     if (payload.notice) { clearTimeout(noticeTimer); notice = { text: payload.notice, error: false }; }
@@ -660,7 +685,7 @@ function render(): void {
     app.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>('form input, form textarea, form select, form button, [data-edit-agent], [data-action=edit-mission], [data-action=add-agent], [data-action=import-template], [data-action=create-task], [data-action=inspect-repo], [data-preview-remove], [data-remove-worktree], [data-remove-worktree-confirm]').forEach(el => { el.disabled = true; });
   }
   if (view === 'office') mountOffice();
-  app.querySelectorAll<HTMLButtonElement>('button:not([id])').forEach((button, index) => { button.id = 'workspace-control-' + index; });
+  app.querySelectorAll<HTMLButtonElement>('button:not([id])').forEach((button, index) => { button.id = POSITIONAL_ID + index; });
   const dialog = app.querySelector<HTMLDialogElement>('dialog');
   // A dialog kept around a live preview is already open and wired.
   if (dialog && !dialog.open) {
@@ -737,7 +762,7 @@ app.addEventListener('click', event => {
   if (control.dataset.officeTask) { selectOfficeItem({ kind: 'task', id: control.dataset.officeTask }); return; }
   if (control.dataset.view) { view = control.dataset.view as View; navOpen = false; render(); if (view === 'timeline') void loadHistory(); return; }
   if (control.dataset.department) { department = control.dataset.department as DepartmentId; view = 'department'; navOpen = false; render(); return; }
-  if (control.dataset.mode) { void requestAction({ type: 'set_mode', mode: control.dataset.mode as 'demo' | 'live' }, workspaceDrafts); return; }
+  if (control.dataset.mode) { void requestAction({ type: 'set_mode', mode: control.dataset.mode as 'demo' | 'live' }); return; }
   if (control.dataset.openTask) { openModal({ kind: 'task', id: control.dataset.openTask }); return; }
   if (control.dataset.editAgent) { openModal({ kind: 'agent', id: control.dataset.editAgent }); return; }
   if (control.dataset.decision && control.dataset.option) {
@@ -762,7 +787,7 @@ app.addEventListener('click', event => {
     case 'return-live': returnToLive(); break;
     case 'toggle-pause': void requestAction({ type: 'set_config', config: { paused: !state!.config.paused } }); break;
     case 'sample-step': void requestAction({ type: 'run_demo_cycle' }); break;
-    case 'reset-demo': void requestAction({ type: 'reset_demo' }, workspaceDrafts); break;
+    case 'reset-demo': void requestAction({ type: 'reset_demo' }, 'all'); break;
     case 'inspect-repo': void requestAction({ type: 'inspect_repo' }); break;
     case 'export-template': void exportTemplate(); break;
     case 'import-template': document.querySelector<HTMLInputElement>('#template-file')?.click(); break;

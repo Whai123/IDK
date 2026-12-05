@@ -796,3 +796,105 @@ test('long unbroken task and teammate text wraps instead of widening the page', 
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
   expect(await overflow()).toBeLessThanOrEqual(1);
 });
+
+test('keyboard focus returns to an action button in a dialog that stays open', async ({ page, request }) => {
+  const proposal = (await state(request)).tasks.find(task => task.status === 'proposed')!;
+  expect(proposal).toBeDefined();
+  await page.goto('/');
+  await page.getByTestId('task-card').filter({ hasText: proposal.title }).locator('[data-open-task]').click();
+  const dialog = page.getByRole('dialog');
+  // The team is paused, so Start is refused and the workbench stays open: focus must be on Start again, not on Close dialog.
+  const start = dialog.getByRole('button', { name: 'Start task', exact: true });
+  await start.focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.getByRole('alert')).toHaveText('Resume the team before starting tasks.');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(start).toBeFocused();
+  // A dismissed task has no actions left, and its proposal card behind the dialog is gone too, which shifts positional ids.
+  // Focus stays where the dialog puts it (Close dialog), never on another button that took the old id.
+  await dialog.getByRole('button', { name: 'Dismiss task', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.locator('.workbench-meta .status-label')).toHaveText('Dismissed');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Close dialog', exact: true })).toBeFocused();
+  await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  // A refused Create proposal keeps focus on that button, so Enter retries instead of closing the dialog.
+  const marketer = (await state(request)).agents.find(agent => agent.enabled && agent.departmentId === 'marketing')!;
+  await mission(page);
+  await page.getByRole('button', { name: 'Create task', exact: true }).click();
+  await dialog.getByLabel('Task title', { exact: true }).fill('Owner from another department');
+  await dialog.getByLabel('Task description', { exact: true }).fill('The server refuses an owner outside the chosen department.');
+  await dialog.getByLabel('Department', { exact: true }).selectOption('engineering');
+  await dialog.getByLabel('Owner', { exact: true }).selectOption(marketer.id);
+  const create = dialog.getByRole('button', { name: 'Create proposal', exact: true });
+  await create.focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog.getByRole('alert')).toHaveText('Choose an enabled teammate in this department.');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(create).toBeFocused();
+});
+
+test('after its decision or proposal is gone, focus never lands on the next card\'s button', async ({ page, request }) => {
+  await act(request, { type: 'set_mission', mission: 'Help a new contributor install this repository in two minutes.' });
+  await act(request, { type: 'create_task', title: 'A second proposal', description: 'Another proposal after the sample one.', departmentId: 'engineering', priority: 'medium', dependsOn: [], requiresDirection: false });
+  await page.goto('/');
+  const onBody = () => page.evaluate(() => document.activeElement === document.body);
+  const decisions = page.getByTestId('decision-card');
+  await expect(decisions).toHaveCount(2);
+  // Positional ids shift once the resolved card is removed; the old id now names the other decision's first option.
+  await decisions.first().locator('[data-option]').first().focus();
+  await page.keyboard.press('Enter');
+  await expect(decisions).toHaveCount(1);
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  expect(await onBody()).toBe(true);
+  const proposals = page.locator('.proposal-panel').getByTestId('task-card');
+  await expect(proposals).toHaveCount(2);
+  await proposals.first().getByRole('button', { name: 'Dismiss proposal', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(proposals).toHaveCount(1);
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  expect(await onBody()).toBe(true);
+  // A control that is still there gets focus back, also when its label changes (Settings' positional Resume team / Pause team).
+  const sampleStep = page.getByRole('button', { name: 'Play sample step', exact: true });
+  await sampleStep.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(sampleStep).toBeFocused();
+  await settings(page);
+  const toggle = page.locator('form[data-form="runtime"] [data-action="toggle-pause"]');
+  await expect(toggle).toHaveText('Resume team');
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveText('Pause team');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+});
+
+test('an unsaved Sample teammate edit does not carry into the Live workspace', async ({ page, request }) => {
+  await act(request, { type: 'set_mode', mode: 'live' });
+  const live = (await state(request)).agents.find(agent => agent.id === 'agent-engineer')!;
+  expect(live).toBeDefined();
+  await act(request, { type: 'set_mode', mode: 'demo' });
+  try {
+    await page.goto('/');
+    await page.getByRole('navigation', { name: 'Management', exact: true }).getByRole('button', { name: /^Team/ }).click();
+    // Sample and Live share seed teammate ids, so drafts keyed by teammate id would reappear in Live's form.
+    await page.locator('[data-edit-agent="agent-engineer"]').click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Teammate name', { exact: true }).fill('A sample-only name');
+    await dialog.getByLabel('Native AI provider', { exact: true }).selectOption(live.provider === 'claude' ? 'codex' : 'claude');
+    await dialog.locator('#agent-agent-engineer-enabled').setChecked(!live.enabled);
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    const liveMode = page.getByRole('group', { name: 'Workspace mode', exact: true }).getByRole('button', { name: 'Live', exact: true });
+    await liveMode.click();
+    await expect(liveMode).toHaveAttribute('aria-pressed', 'true');
+    await page.locator('[data-edit-agent="agent-engineer"]').click();
+    await expect(dialog.getByLabel('Teammate name', { exact: true })).toHaveValue(live.name);
+    await expect(dialog.getByLabel('Native AI provider', { exact: true })).toHaveValue(live.provider);
+    if (live.enabled) await expect(dialog.locator('#agent-agent-engineer-enabled')).toBeChecked();
+    else await expect(dialog.locator('#agent-agent-engineer-enabled')).not.toBeChecked();
+  } finally {
+    await act(request, { type: 'set_mode', mode: 'live' });
+  }
+});
