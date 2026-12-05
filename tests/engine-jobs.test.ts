@@ -1,13 +1,16 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { ProviderStatus, WorkspaceState } from '../src/lib/types.ts';
 import { WorkspaceEngine } from '../server/engine.ts';
+import type { EngineAdapters } from '../server/engine.ts';
 import { runCommand } from '../server/providers.ts';
 import type { PersistedWorkspace, WorkspaceStore } from '../server/store.ts';
+import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 import { fixture, now, task, waitFor } from './helpers/engine-fixture.ts';
 
 // Replaces store.save so that a save fails when failing(value) is true, as on a full disk.
@@ -80,10 +83,11 @@ test('a scheduled inspection rejected by shutdown writes nothing after close', a
   const { engine, store } = await fixture(t, { now: () => new Date(clock) });
   await engine.dispatch({ type: 'set_config', config: { autoInspect: true } });
   clock = Date.parse(engine.getState().runtime.nextCycleAt!) + 1;
+  const checkpoints = engine.getHistory().entries.length;
   const cycle = engine.tick(); const closing = engine.close();
   await Promise.all([cycle, closing]);
   const saved = await store.load();
-  assert.equal(saved.history!.live.checkpoints[0].kind, 'shutdown');
+  assert.equal(saved.history!.live.checkpoints.length, checkpoints, 'neither the rejected inspection nor a close without a job records a checkpoint');
   assert.equal(saved.live.runtime.nextCycleAt, null); assert.equal(saved.live.runtime.error, null);
   assert.equal(engine.getState().runtime.nextCycleAt, null); assert.equal(engine.getState().runtime.error, null);
   assert.equal(engine.getHistory().entries.some((entry) => entry.kind === 'inspection_error'), false);
@@ -96,13 +100,15 @@ test('a scheduled inspection that fails while the server closes writes nothing a
   let fail: ((error: Error) => void) | undefined;
   adapters.inspectRepository = () => new Promise((_resolve, reject) => { fail = reject; });
   clock = Date.parse(engine.getState().runtime.nextCycleAt!) + 1;
+  const checkpoints = engine.getHistory().entries.length;
   const cycle = engine.tick(); await waitFor(() => !!fail);
   const closing = engine.close(); fail!(new Error('Repository went away.'));
   await Promise.all([cycle, closing]);
   const saved = await store.load();
-  assert.equal(saved.history!.live.checkpoints[0].kind, 'shutdown');
+  assert.equal(saved.history!.live.checkpoints.length, checkpoints, 'neither the failed inspection nor a close without a job records a checkpoint');
   assert.equal(saved.live.runtime.nextCycleAt, null); assert.equal(saved.live.runtime.error, null);
   assert.equal(engine.getState().runtime.nextCycleAt, null); assert.equal(engine.getState().runtime.error, null);
+  assert.equal(engine.getHistory().entries.some((entry) => entry.kind === 'inspection_error'), false);
 });
 
 test('a queued task without an available teammate does not block later runnable tasks', async (t) => {
@@ -172,4 +178,119 @@ test('closing the workspace kills a provider’s group members that ignore SIGTE
   let state = ''; const killedBy = Date.now() + 300;
   do { state = (await runCommand('ps', ['-o', 'stat=', '-p', String(helper)], { timeoutMs: 5000 })).stdout.trim(); } while (state && !state.startsWith('Z') && Date.now() < killedBy);
   assert.ok(!state || state.startsWith('Z'), `the helper is still running: ${state}`);
+});
+
+test('a clean stop without a running job records no checkpoint, so plain restarts keep the real history', async (t) => {
+  const { engine, store, adapters } = await fixture(t);
+  await engine.dispatch({ type: 'send_message', text: 'A real founder direction.' });
+  await engine.close();
+  const before = await store.load();
+  assert.equal(before.history!.live.checkpoints[0].kind, 'send_message', 'closing records no shutdown checkpoint');
+  for (let index = 0; index < 3; index++) { const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false }); await restarted.close(); }
+  const after = await store.load();
+  for (const mode of ['demo', 'live'] as const) assert.deepEqual(after.history![mode].checkpoints.map((entry) => entry.id), before.history![mode].checkpoints.map((entry) => entry.id), `plain restarts add no ${mode} checkpoints`);
+});
+
+test('opening the workspace removes the temporary files interrupted saves left, and nothing else', async (t) => {
+  const { engine, store, adapters } = await fixture(t);
+  await engine.close();
+  const name = () => `.workspace-${randomUUID()}.tmp`;
+  const stale = [join(store.directory, name()), join(store.directory, name())];
+  for (const path of stale) await writeFile(path, '{"schemaVersion":1,"partial":');
+  const outside = join(dirname(store.directory), 'outside.tmp'); await writeFile(outside, 'Not a workspace save.');
+  const linked = join(store.directory, name()); await symlink(outside, linked);
+  const folder = join(store.directory, name()); await mkdir(folder);
+  const other = join(store.directory, '.workspace-notes.tmp'); await writeFile(other, 'Not a save either.');
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  try {
+    for (const path of stale) await assert.rejects(lstat(path), { code: 'ENOENT' }, 'a temporary file an interrupted save left is removed');
+    assert.ok((await lstat(linked)).isSymbolicLink(), 'a symlink is not a temporary file a save writes'); assert.equal(await readFile(outside, 'utf8'), 'Not a workspace save.');
+    assert.ok((await lstat(folder)).isDirectory()); assert.equal(await readFile(other, 'utf8'), 'Not a save either.');
+  } finally { await restarted.close(); }
+});
+
+// An unclean stop (SIGKILL, a crash, or a closed terminal while SIGHUP was unhandled) ends the server while a provider job runs: nothing after the
+// job's last save reaches workspace.json. These tests abandon the first engine mid-job, as such a stop does, and open another on its state directory.
+function interruptedRun(workspace: (input: Parameters<EngineAdapters['runProviderTask']>[0]) => string) {
+  let adopted!: () => void; const recorded = new Promise<void>((resolve) => { adopted = resolve; });
+  const run: EngineAdapters['runProviderTask'] = async (input) => {
+    await input.onWorkspace?.(workspace(input)); adopted();
+    // The native CLI is still running when the server dies, so this job never reports a result to the abandoned engine.
+    return new Promise((resolve) => input.signal.addEventListener('abort', () => resolve({ exitCode: null, stdout: '', stderr: '', interrupted: true, workspacePath: workspace(input), worktreeChanged: true }), { once: true }));
+  };
+  return { run, recorded };
+}
+
+test('an unclean stop mid-job keeps the fresh worktree the job ran in: recovery records it, and resume and removal reach it', async (t) => {
+  const retained = '/retained/interrupted';
+  const { run, recorded } = interruptedRun(() => retained);
+  const { engine, store, adapters } = await fixture(t, { tasks: [task('interrupted')], run });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'interrupted', action: 'start' });
+  await recorded;
+  const resumed: Parameters<EngineAdapters['runProviderTask']>[0][] = [];
+  const restarted = await WorkspaceEngine.open(store, { ...adapters, runProviderTask: async (input) => { resumed.push(input); return { exitCode: 0, stdout: 'Finished in the same worktree.', stderr: '', workspacePath: input.upstreamWorkspacePath, worktreeChanged: true }; } }, { scheduler: false });
+  try {
+    const state = restarted.getState(), recovered = state.tasks[0];
+    assert.equal(recovered.status, 'paused');
+    assert.equal(recovered.workspacePath, retained, 'the worktree the interrupted job ran in is recorded as the task’s own');
+    const evidence = recovered.evidence.find((item) => item.label === 'Interrupted provider job');
+    assert.ok(evidence, 'the task’s evidence says an interrupted job ran in that worktree');
+    assert.equal(evidence.source, 'observed'); assert.equal(evidence.kind, 'command'); assert.match(evidence.detail, /\/retained\/interrupted/); assert.match(evidence.detail, /not been reviewed/);
+    assert.equal(state.runtime.status, 'interrupted'); assert.match(state.runtime.error ?? '', /server stopped/);
+    assert.doesNotMatch(state.runtime.error ?? '', /inspect retained evidence/, 'recovery does not promise evidence that may not exist');
+    assert.equal(restarted.getHistory().entries[0].kind, 'recovery');
+    assert.equal((await store.load()).jobWorkspaces?.interrupted, undefined, 'the recovered job is no longer recorded as running');
+    assert.equal(worktreeRemovalBlocker(state, recovered), null, 'the founder can remove the worktree from the workbench');
+    await restarted.dispatch({ type: 'task_action', taskId: 'interrupted', action: 'resume' });
+    await waitFor(() => restarted.getState().tasks[0].status === 'review');
+    assert.equal(resumed.length, 1); assert.equal(resumed[0].upstreamWorkspacePath, retained, 'resume continues in that worktree instead of creating another');
+  } finally { await restarted.close(); }
+});
+
+test('an unclean stop mid-job in an inherited worktree sends the done tasks that record it back to review', async (t) => {
+  const shared = '/retained/shared';
+  const { run, recorded } = interruptedRun((input) => input.upstreamWorkspacePath!);
+  const { engine, store, adapters } = await fixture(t, { run, tasks: [
+    task('accepted', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: shared }),
+    task('verified', { status: 'done', departmentId: 'engineering', agentId: 'agent-qa', dependsOn: ['accepted'], handoff: 'delivery', workspacePath: shared }),
+    task('elsewhere', { status: 'done', workspacePath: '/retained/elsewhere' }),
+    task('follow-up', { dependsOn: ['accepted'] }),
+  ] });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'follow-up', action: 'start' });
+  await recorded;
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  try {
+    const byId = (id: string) => restarted.getState().tasks.find((item) => item.id === id)!;
+    assert.equal(byId('follow-up').status, 'paused'); assert.equal(byId('follow-up').workspacePath, shared);
+    assert.match(byId('follow-up').evidence.find((item) => item.label === 'Interrupted provider job')?.detail ?? '', /\/retained\/shared/);
+    for (const id of ['accepted', 'verified']) {
+      assert.equal(byId(id).status, 'review', `${id}: prior acceptance does not cover the interrupted job’s changes`);
+      const evidence = byId(id).evidence.at(-1)!;
+      assert.equal(evidence.label, 'Acceptance needs another review'); assert.equal(evidence.kind, 'diff'); assert.equal(evidence.source, 'observed'); assert.match(evidence.detail, /follow-up/);
+    }
+    assert.equal(byId('elsewhere').status, 'done', 'a task with another worktree keeps its acceptance');
+  } finally { await restarted.close(); }
+});
+
+test('the worktree a job adopts is saved before its CLI runs, and forgotten again when the job reports it gone', async (t) => {
+  const vanished = '/retained/vanished';
+  let during: { live?: string; saved?: string; job?: string } = {};
+  const opened = await fixture(t, { tasks: [task('vanishing')], run: async (input) => {
+    await input.onWorkspace?.(vanished);
+    const saved = await opened.store.load();
+    during = { live: opened.engine.getState().tasks[0].workspacePath, saved: saved.live.tasks[0].workspacePath, job: saved.jobWorkspaces?.vanishing };
+    return { exitCode: null, stdout: '', stderr: '', error: 'The isolated task worktree no longer exists. It may have been removed outside this workspace while the task ran.' };
+  } });
+  const { engine, store, adapters } = opened;
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'vanishing', action: 'start' });
+  await waitFor(() => engine.getState().tasks[0].status === 'failed');
+  assert.deepEqual(during, { live: vanished, saved: vanished, job: vanished }, 'the running task shows and saves its worktree');
+  assert.equal(engine.getState().tasks[0].workspacePath, undefined, 'a worktree the job reports gone is not kept as retained');
+  await engine.close(); // waits for the job's save
+  assert.equal((await store.load()).jobWorkspaces?.vanishing, undefined, 'a reported result ends the job’s record');
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  try {
+    assert.equal(restarted.getState().tasks[0].evidence.some((item) => item.label === 'Interrupted provider job'), false, 'a finished job is not recovered as interrupted');
+    assert.notEqual(restarted.getHistory().entries[0].kind, 'recovery');
+  } finally { await restarted.close(); }
 });

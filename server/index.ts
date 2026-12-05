@@ -131,10 +131,13 @@ async function main(): Promise<void> {
   console.log(`Startup Workspace API: http://127.0.0.1:${port}`);
   let stopping = false;
   const shutdown = async () => {
-    if (stopping) return; stopping = true;
+    if (stopping) { console.log('Shutdown is already in progress; waiting for the workspace to be saved and open requests to end.'); return; }
+    stopping = true;
     app.closeStreams(); app.server.close();
     await engine.close(); process.exitCode = 0;
   };
-  process.once('SIGINT', () => { void shutdown(); }); process.once('SIGTERM', () => { void shutdown(); });
+  // SIGHUP comes from a closed terminal or a dropped SSH session. The listeners stay installed: a repeated signal (a second Ctrl+C) would
+  // otherwise get the default action, or tsx's own handler, and exit before close() has stopped the provider job and saved the workspace.
+  for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => { void shutdown(); });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().catch((error: unknown) => { console.error((error as Error).message); process.exitCode = 1; });

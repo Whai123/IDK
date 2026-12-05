@@ -311,6 +311,29 @@ test('accepted predecessor content reaches the next role in a validated retained
   } finally { await cleanup(path, result); await cleanup(foreign); }
 });
 
+test('a run reports the worktree it adopts, fresh or inherited, before its native CLI starts', async () => {
+  const path = await repository(true);
+  const foreign = await repository(true);
+  let result: ProviderTaskResult | undefined;
+  try {
+    const events: string[] = [];
+    const runner = providerRunner(async (_command, _args, options) => { events.push(`cli ${options?.cwd}`); return { exitCode: 0, stdout: '', stderr: '' }; });
+    // The engine saves the path here, so an unclean stop while the CLI runs cannot lose the worktree it edits.
+    const onWorkspace = async (workspace: string) => { events.push(`workspace ${workspace} ${(await registeredWorktrees(path)).includes(workspace) ? 'registered' : 'unregistered'}`); };
+    result = await runProviderTask({ ...input(path, runner), onWorkspace });
+    assert.ok(result.workspacePath);
+    assert.deepEqual(events, [`workspace ${result.workspacePath} registered`, `cli ${result.workspacePath}`], 'a fresh worktree is reported once Git has created it, before the CLI starts in it');
+    events.length = 0;
+    const continued = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: result.workspacePath, onWorkspace });
+    assert.equal(continued.workspacePath, result.workspacePath);
+    assert.deepEqual(events, [`workspace ${result.workspacePath} registered`, `cli ${result.workspacePath}`], 'an inherited worktree is reported before the CLI starts in it');
+    events.length = 0;
+    const rejected = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: foreign, onWorkspace });
+    assert.match(rejected.error ?? '', /not a worktree/);
+    assert.deepEqual(events, [], 'a run that adopts no worktree reports none');
+  } finally { await cleanup(path, result); await cleanup(foreign); }
+});
+
 test('workspace comparison observes untracked-file edits without reading their contents', async () => {
   const path = await repository(true);
   let result: ProviderTaskResult | undefined;

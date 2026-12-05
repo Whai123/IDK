@@ -248,6 +248,12 @@ export interface ProviderTaskInput {
   commandRunner?: CommandRunner;
   /** Caller supplies only an accepted predecessor or a direction-resolved continuation, serially. */
   upstreamWorkspacePath?: string;
+  /**
+   * Called with the worktree this run adopted (fresh once Git has created it, or the validated inherited one) and awaited before the native CLI
+   * starts, so the caller can save it: an unclean server stop while the CLI runs then cannot lose the worktree it edits. A rejection ends the run
+   * before launch, as a runner failure that reports the worktree.
+   */
+  onWorkspace?: (workspacePath: string) => void | Promise<void>;
 }
 
 export interface ProviderTaskResult extends CommandResult {
@@ -533,6 +539,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       gitDir = await registeredGitDir(commonDir, createdWorkspace);
       if (!gitDir) return failure('Git did not register the isolated worktree it created. Check git worktree list in the connected repository.');
     }
+    await input.onWorkspace?.(workspacePath);
     // The .git file is compared after the run. The CLI's own git commands run in the worktree through it, so it must name the registered gitdir first.
     // Validated this strictly, an unchanged file after the run also means an unchanged Git identity.
     const pointer = await smallFile(join(workspacePath!, '.git'));

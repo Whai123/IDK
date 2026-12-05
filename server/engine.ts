@@ -17,7 +17,7 @@ type ProviderResult = { exitCode: number | null; stdout: string; stderr: string;
 export interface EngineAdapters {
   inspectRepository(path: string): Promise<Inspection>;
   checkProviders(): Promise<ProviderStatus[]>;
-  runProviderTask(input: { provider: Agent['provider']; repoPath: string; upstreamWorkspacePath?: string; decisions?: Pick<Decision, 'id' | 'title' | 'answer' | 'departmentId' | 'taskIds' | 'answeredAt'>[]; task: Pick<Task, 'id' | 'title' | 'description'>; agent: Pick<Agent, 'name' | 'role' | 'departmentId'>; mission: string; messages: Message[]; signal: AbortSignal }): Promise<ProviderResult>;
+  runProviderTask(input: { provider: Agent['provider']; repoPath: string; upstreamWorkspacePath?: string; decisions?: Pick<Decision, 'id' | 'title' | 'answer' | 'departmentId' | 'taskIds' | 'answeredAt'>[]; task: Pick<Task, 'id' | 'title' | 'description'>; agent: Pick<Agent, 'name' | 'role' | 'departmentId'>; mission: string; messages: Message[]; signal: AbortSignal; onWorkspace?: (workspacePath: string) => Promise<void> }): Promise<ProviderResult>;
   /** Removes one validated, registered task worktree (and nothing else), or only prunes when its directory is already missing (`missing`); called only for the founder's remove_worktree action. */
   removeWorktree(input: { repoPath: string; workspacePath: string }): Promise<{ workspacePath: string; removedDirectory: string | null; pruned: boolean; missing?: boolean }>;
 }
@@ -134,6 +134,7 @@ export class WorkspaceEngine {
   private constructor(private data: PersistedWorkspace, readonly store: WorkspaceStore, private adapters: EngineAdapters, private now: () => Date) { this.persisted = { demo: structuredClone(data.demo), live: structuredClone(data.live) }; }
 
   static async open(store: WorkspaceStore, adapters: EngineAdapters, options: { now?: () => Date; scheduler?: boolean } = {}): Promise<WorkspaceEngine> {
+    await store.removeInterruptedSaves();
     const engine = new WorkspaceEngine(await store.load(), store, adapters, options.now ?? (() => new Date()));
     for (const mode of ['demo', 'live'] as const) {
       const state = engine.data[mode];
@@ -146,9 +147,26 @@ export class WorkspaceEngine {
     // on macOS), and the UI compares recorded paths as strings, so existing paths are canonicalized here. A missing path is kept as recorded.
     for (const task of live.tasks) for (const key of ['workspacePath', 'handoffWorkspacePath'] as const) { const path = task[key]; if (path) task[key] = await realpath(path).catch(() => path); }
     const running = live.tasks.filter((task) => task.status === 'running');
-    if (running.length) {
-      for (const task of running) { task.status = 'paused'; task.updatedAt = engine.time(); engine.data.pausedFrom[task.id] = 'queued'; }
-      live.runtime.status = 'interrupted'; live.runtime.error = 'The server stopped during a job. Its task is paused; inspect retained evidence before resuming.'; live.runtime.activeTaskId = null;
+    for (const task of running) { task.status = 'paused'; task.updatedAt = engine.time(); engine.data.pausedFrom[task.id] = 'queued'; }
+    // A job records the worktree it adopts before its CLI starts and its result clears the record, so one left here belongs to a job the server stopped
+    // before its result was saved (its task is running, or paused by close()). Keep that worktree as the task's own, so resume continues there and
+    // remove_worktree reaches it, say so in observed evidence, and send done tasks that record it back to review, as the job's result would have.
+    const interrupted: Task[] = [];
+    for (const [id, recorded] of Object.entries(engine.data.jobWorkspaces ?? {})) {
+      const task = live.tasks.find((item) => item.id === id); if (!task) continue;
+      const path = await realpath(recorded).catch(() => recorded), at = engine.time();
+      task.workspacePath = path; task.updatedAt = at; interrupted.push(task);
+      task.evidence.push({ id: randomUUID(), label: 'Interrupted provider job', detail: `The server stopped while a provider job ran in this worktree, before the job's result was recorded: ${path}\nChanges the job made there have not been reviewed, and no exit code, diff or final report was captured. After an unclean stop its native CLI may still be running there; make sure it has stopped, then review the worktree before resuming. Resuming continues in this worktree.`, kind: 'command', source: 'observed', recordedAt: at });
+      for (const shared of live.tasks.filter((item) => item.id !== task.id && item.status === 'done' && item.workspacePath === path)) {
+        shared.status = 'review'; shared.updatedAt = at;
+        shared.evidence.push({ id: randomUUID(), label: 'Acceptance needs another review', detail: `A provider job for “${task.title}” ran in this retained worktree when the server stopped, and its changes were not reviewed. Prior acceptance no longer covers its current contents.`, kind: 'diff', source: 'observed', recordedAt: at });
+        engine.activity(live, 'Prior acceptance invalidated', `${shared.title}: review the retained worktree after the interrupted job.`, shared.departmentId);
+      }
+    }
+    delete engine.data.jobWorkspaces;
+    const recovered = running.length > 0 || interrupted.length > 0;
+    if (recovered) {
+      live.runtime.status = 'interrupted'; live.runtime.error = 'The server stopped during a provider job, before the job’s result was recorded. Its task is paused; check the worktree it records, if any, before resuming.'; live.runtime.activeTaskId = null;
       engine.activity(live, 'Interrupted work recovered', live.runtime.error);
     }
     // Older versions did not record repository findings in unstartedTaskIds. A finding that never ran a provider job (no agent evidence) and is
@@ -161,7 +179,7 @@ export class WorkspaceEngine {
     live.providers = await adapters.checkProviders();
     engine.data.demo.providers = structuredClone(live.providers);
     engine.refresh(live);
-    await engine.persist(running.length ? 'recovery' : 'workspace_opened', running.length ? 'Interrupted work recovered' : 'Workspace opened', running.length ? live.runtime.error! : 'Provider availability was checked; no provider job was invoked.');
+    await engine.persist(recovered ? 'recovery' : 'workspace_opened', recovered ? 'Interrupted work recovered' : 'Workspace opened', recovered ? live.runtime.error! : 'Provider availability was checked; no provider job was invoked.');
     if (options.scheduler !== false) engine.timer = setInterval(() => { engine.tick().catch((error: unknown) => { console.error('Scheduled workspace cycle failed:', error); }); }, 1000);
     return engine;
   }
@@ -509,6 +527,16 @@ export class WorkspaceEngine {
   private async runJob(job: NonNullable<WorkspaceEngine['job']>, taskId: string, agentId: string): Promise<void> {
     let input: Parameters<EngineAdapters['runProviderTask']>[0] | null = null;
     let continuesOwnWorktree = false;
+    // The worktree this job adopted before its CLI started (see onWorkspace below) and the task's record it replaced.
+    let adopted: { path: string; previous: string | undefined } | undefined;
+    // Saves the worktree under the lock before the CLI starts, so an unclean stop while it runs cannot lose it: open() recovers the task with it.
+    const onWorkspace = (workspacePath: string) => this.locked(async () => {
+      const state = this.data.live, task = state.tasks.find((item) => item.id === taskId); if (!task) return;
+      adopted = { path: workspacePath, previous: adopted ? adopted.previous : task.workspacePath };
+      if (task.workspacePath !== workspacePath) { task.workspacePath = workspacePath; task.updatedAt = this.time(); }
+      (this.data.jobWorkspaces ??= {})[taskId] = workspacePath;
+      await this.persistJob('provider_worktree', 'Provider worktree recorded', `${task.title} runs in ${workspacePath}. It was recorded before the provider CLI started; no result is implied.`, 'The provider worktree'); this.emit();
+    });
     try {
       await this.locked(async () => {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId); const agent = state.agents.find((item) => item.id === agentId);
@@ -535,15 +563,19 @@ export class WorkspaceEngine {
         continuesOwnWorktree = !workspaces.length && !!task.workspacePath;
         const rank = (decision: Decision) => decision.taskIds.includes(task.id) ? 0 : decision.departmentId === task.departmentId ? 1 : decision.departmentId === 'product' ? 2 : 3;
         const decisions = state.decisions.filter((decision) => decision.status === 'resolved').sort((a, b) => rank(a) - rank(b) || (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).map(({ id, title, answer, departmentId, taskIds, answeredAt }) => ({ id, title, answer, departmentId, taskIds, answeredAt }));
-        input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal };
+        input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal, onWorkspace };
         this.activity(state, 'Native provider job started', `${agent.name} (${agent.provider}) is working on ${task.title}. Output will require founder review.`, task.departmentId);
         await this.persistJob('provider_started', 'Native provider job started', `${agent.name} (${agent.provider}) started ${task.title}. A start is not a completed or verified result.`, 'The provider job start'); this.emit();
       });
       if (!input) return;
       const result = await this.adapters.runProviderTask(input);
       await this.locked(async () => {
-        const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId); if (!task) return;
+        const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId);
+        delete this.data.jobWorkspaces?.[taskId];
+        if (!task) return;
         if (result.workspacePath) task.workspacePath = result.workspacePath;
+        // A run reports no worktree once the one it adopted is gone: restore the record that adoption replaced, as if it had never been made.
+        else if (adopted && task.workspacePath === adopted.path) { if (adopted.previous) task.workspacePath = adopted.previous; else delete task.workspacePath; }
         // The task's own retained worktree is gone (or was recorded by an earlier failed worktree add): forget it so the next Start creates a fresh one instead of failing on it again.
         const forgetOwnWorktree = continuesOwnWorktree && !!result.upstreamMissing && task.workspacePath === input!.upstreamWorkspacePath;
         if (forgetOwnWorktree) delete task.workspacePath;
@@ -575,6 +607,7 @@ export class WorkspaceEngine {
     } catch (error) {
       await this.locked(async () => {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId);
+        delete this.data.jobWorkspaces?.[taskId];
         if (task && !job.invalidated && task.status === 'running') { task.status = 'failed'; task.updatedAt = this.time(); task.artifact = boundArtifact([task.artifact, `Job failed: ${(error as Error).message}`].filter(Boolean).join('\n\n')); }
         state.runtime.error = (error as Error).message; this.refresh(state);
         await this.persistJob('provider_error', 'Provider job error recorded', (error as Error).message, 'The error'); this.emit();
@@ -614,7 +647,8 @@ export class WorkspaceEngine {
       for (const task of live.tasks) if (task.status === 'running') { task.status = 'paused'; this.data.pausedFrom[task.id] = 'queued'; task.updatedAt = this.time(); }
       if (job) { live.runtime.status = 'interrupted'; live.runtime.error = 'Server shutdown interrupted the provider job. Review retained work before resuming.'; }
       live.runtime.activeTaskId = null; live.runtime.nextCycleAt = null;
-      await this.persist('shutdown', 'Workspace server closed', job ? 'A provider job was interrupted; review retained output before resuming.' : 'Server closed without an active provider job. No provider completion is implied.', [this.data.activeMode]); this.emit();
+      // Only an interrupted job forces a checkpoint; otherwise one is recorded only if closing changed something, so plain restarts keep the real history.
+      await this.persist('shutdown', 'Workspace server closed', job ? 'A provider job was interrupted; review retained output before resuming.' : 'Server closed without an active provider job. No provider completion is implied.', job ? [this.data.activeMode] : []); this.emit();
     });
     if (job?.promise) await Promise.race([job.promise, new Promise<void>((resolve) => { const timer = setTimeout(resolve, 5000); timer.unref(); })]);
     // The process may exit before a pending 1 s SIGKILL escalation fires; finish it so provider group members that ignore SIGTERM do not outlive the server.

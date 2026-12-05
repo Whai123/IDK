@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Message } from '../src/lib/types.ts';
+import type { HistoryEntry, Message } from '../src/lib/types.ts';
 import { ARTIFACT_RETAINED_CHARS, MESSAGES_RETAINED_LIMIT, WorkspaceEngine } from '../server/engine.ts';
+import { createCheckpoint, freshWorkspace } from '../server/store.ts';
 import type { PersistedWorkspace } from '../server/store.ts';
 import { FENCE_LINE, fenceToReopen } from '../src/lib/code-fences.ts';
 import { fixture, now, task, waitFor } from './helpers/engine-fixture.ts';
@@ -137,6 +138,50 @@ test('the reopened fence balances the retained text at every cut, by the fence r
   assert.equal(fenceToReopen('prose\n```ts\ncode', 6), null, 'a cut just before an opening fence leaves the opening to the retained text');
   assert.equal(fenceToReopen('prose\n```ts\ncode', 7), '```ts', 'a cut inside the opening fence still reopens the block');
   assert.equal(fenceToReopen('Use ``` to open a block.\nprose', 4), '```', 'a retained line that only now reads as a fence is closed again at once');
+});
+
+const historicalMarker = /^\[Historical excerpt clipped: earlier output omitted; the most recent output follows\.[^\n]*\]\n\n/;
+const checkpointEntry = (id: string, taskIds: string[] = []): HistoryEntry => ({ id, recordedAt: now, kind: 'test', title: 'Recorded mutation', detail: 'Test checkpoint.', source: 'live', taskIds, decisionIds: [], missionRevision: 1, limitations: [] });
+
+test('checkpoints keep the most recent artifact output, so a replay shows the run it records and its final report', async (t) => {
+  let runs = 0;
+  const output = (run: number) => `RUN ${run} LOG\n${`run ${run} progress line\n`.repeat(600)}RUN ${run} FINAL REPORT: ${run === 1 ? 'failed, retry needed' : 'implemented and ready for review'}`;
+  const { engine } = await fixture(t, { tasks: [task('report', { status: 'queued' })], run: async () => { runs++; return { exitCode: runs === 1 ? 1 : 0, stdout: output(runs), stderr: '', workspacePath: '/retained/report' }; } });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await waitFor(() => engine.getState().tasks[0].status === 'failed');
+  await engine.dispatch({ type: 'task_action', taskId: 'report', action: 'start' });
+  await waitFor(() => engine.getState().tasks[0].status === 'review');
+  const live = engine.getState().tasks[0].artifact, entries = engine.getHistory().entries;
+  const replayed = (kind: string) => engine.getHistoryCheckpoint(entries.find((entry) => entry.kind === kind)!.id).snapshot.tasks[0].artifact;
+  const excerpt = (artifact: string) => { const marker = historicalMarker.exec(artifact); assert.ok(marker, 'a clipped excerpt starts with a visible marker'); return artifact.slice(marker[0].length); };
+  const failed = excerpt(replayed('provider_failed')), completed = excerpt(replayed('provider_completed'));
+  assert.equal(failed, output(1).slice(-8192), 'the failed run’s checkpoint keeps the most recent 8192 characters, ending with that run’s report');
+  assert.equal(completed, live.slice(-8192), 'so does the re-run’s checkpoint');
+  assert.match(completed, /RUN 2 FINAL REPORT: implemented/); assert.doesNotMatch(completed, /run 1/, 'it shows the re-run, not the first run’s opening lines');
+  assert.ok(live.startsWith('RUN 1 LOG') && live.endsWith(output(2)), 'the current artifact is not clipped');
+});
+
+test('a checkpoint excerpt cut inside a code block reopens it, and the tighter budget keeps the most recent output too', () => {
+  const state = freshWorkspace().live;
+  const full = `Brief.\n\`\`\`ts\n${'const line = 1;\n'.repeat(1_000)}\`\`\`\nFinal report: done.`;
+  const inside = `Brief.\n\`\`\`ts\n${'const line = 1;\n'.repeat(1_000)}// The block is still open at the end.`;
+  state.tasks = [task('closed', { artifact: full }), task('open', { artifact: inside }), task('short', { artifact: 'Short output.' })];
+  const [closed, open, short] = createCheckpoint(state, checkpointEntry('fenced')).snapshot.tasks;
+  for (const [snapshot, original] of [[closed, full], [open, inside]] as const) {
+    const cut = original.length - 8192;
+    assert.match(snapshot.artifact, /The clip fell inside a code block, which is reopened below\.\]\n\n```ts\n/);
+    assert.equal(snapshot.artifact.slice(snapshot.artifact.indexOf('\n```ts\n') + '\n```ts\n'.length), original.slice(cut), 'the most recent 8192 characters follow the reopened fence');
+    assertRendersAsBefore(snapshot.artifact, original, cut, snapshot.id);
+  }
+  assert.equal(short.artifact, 'Short output.', 'an artifact within the budget is kept whole');
+  // Long descriptions push the snapshot over 1 MiB, so the tighter tier keeps 1024 characters of each artifact, also from the end.
+  state.tasks = Array.from({ length: 150 }, (_, index) => task(`large-${index}`, { description: 'D'.repeat(8_000), artifact: `Opening lines.\n${'x'.repeat(20_000)}\nFINAL REPORT ${index}` }));
+  const checkpoint = createCheckpoint(state, checkpointEntry('tight', ['large-0']));
+  const tight = checkpoint.snapshot.tasks.find((item) => item.id === 'large-0')!.artifact;
+  assert.ok(checkpoint.snapshot.tasks.every((item) => item.description.length < 8_000), 'precondition: the tighter tier ran');
+  assert.match(tight, historicalMarker); assert.equal(tight.match(/Historical excerpt/g)?.length, 1, 'one marker');
+  assert.equal(tight.slice(tight.match(historicalMarker)![0].length), state.tasks[0].artifact.slice(-1024), 'the tighter excerpt keeps the most recent 1024 characters');
+  assert.ok(checkpoint.limitations.some((entry) => entry.includes('task output')));
 });
 
 test('founder messages keep the most recent 500, dropping the oldest of an oversized saved conversation first', async (t) => {

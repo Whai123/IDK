@@ -1,7 +1,8 @@
-import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { HistoryCheckpoint, HistoryEntry, TaskStatus, WorkspaceState } from '../src/lib/types.ts';
+import { fenceToReopen } from '../src/lib/code-fences.ts';
 import { createState } from './seed.ts';
 
 export interface PersistedWorkspace {
@@ -13,6 +14,8 @@ export interface PersistedWorkspace {
   dismissedFindingKeys: string[];
   pausedFrom: Record<string, TaskStatus>;
   unstartedTaskIds?: string[];
+  /** Live task id -> the worktree its provider job adopted before the CLI started. The job's result or error clears it, so open() recovers any left. */
+  jobWorkspaces?: Record<string, string>;
   history?: Record<'demo' | 'live', { checkpoints: HistoryCheckpoint[]; droppedCount: number }>;
 }
 
@@ -29,8 +32,17 @@ export function createCheckpoint(state: WorkspaceState, entry: HistoryEntry): Hi
     if (text.length <= maximum) return text;
     clipped.add(label); return `${text.slice(0, maximum)}\n[Historical excerpt clipped; current workspace may contain more.]`;
   };
+  // Jobs append their output, report and errors to the artifact, so its excerpt keeps the most recent characters, as boundArtifact in engine.ts does,
+  // and reopens a code block the cut falls inside. Re-clipping an excerpt keeps one marker: the shorter tail never reaches the earlier one.
+  const recentOutput = (text: string, maximum: number): string => {
+    if (text.length <= maximum) return text;
+    clipped.add('task output');
+    let start = text.length - maximum; const code = text.charCodeAt(start); if (code >= 0xdc00 && code <= 0xdfff) start++; // never start inside a surrogate pair
+    const fence = fenceToReopen(text, start);
+    return `[Historical excerpt clipped: earlier output omitted; the most recent output follows.${fence === null ? ']\n\n' : ` The clip fell inside a code block, which is reopened below.]\n\n${fence}\n`}${text.slice(start)}`;
+  };
   for (const task of snapshot.tasks) {
-    task.artifact = snippet(task.artifact, 8192, 'task output');
+    task.artifact = recentOutput(task.artifact, 8192);
     if (task.evidence.length > 32) { clipped.add('evidence records'); task.evidence = task.evidence.slice(-32); }
     for (const evidence of task.evidence) evidence.detail = snippet(evidence.detail, 2048, 'evidence detail');
     if (task.preview && task.preview.html.length > 16384) { delete task.preview; clipped.add('large HTML previews'); }
@@ -42,7 +54,7 @@ export function createCheckpoint(state: WorkspaceState, entry: HistoryEntry): Hi
   const checkpoint: HistoryCheckpoint = { ...entry, limitations, snapshot };
   if (bytes(checkpoint) > CHECKPOINT_BYTE_LIMIT) {
     for (const task of snapshot.tasks) {
-      task.description = snippet(task.description, 512, 'task descriptions'); task.artifact = snippet(task.artifact, 1024, 'task output');
+      task.description = snippet(task.description, 512, 'task descriptions'); task.artifact = recentOutput(task.artifact, 1024);
       if (task.evidence.length > 4) { task.evidence = task.evidence.slice(-4); clipped.add('evidence records'); }
       for (const evidence of task.evidence) evidence.detail = snippet(evidence.detail, 512, 'evidence detail');
       if (task.preview) { delete task.preview; clipped.add('HTML previews'); }
@@ -91,11 +103,21 @@ export class WorkspaceStore {
         while (history.checkpoints.length > HISTORY_RETAINED_LIMIT || bytes(history) > HISTORY_BYTE_LIMIT) { history.checkpoints.pop(); history.droppedCount++; }
       }
       if (value.unstartedTaskIds !== undefined && (!Array.isArray(value.unstartedTaskIds) || value.unstartedTaskIds.some((id) => typeof id !== 'string'))) throw new Error('Invalid saved task authoring state. The original state has been left intact.');
+      if (value.jobWorkspaces !== undefined && (!value.jobWorkspaces || typeof value.jobWorkspaces !== 'object' || Array.isArray(value.jobWorkspaces) || Object.values(value.jobWorkspaces).some((path) => typeof path !== 'string'))) throw new Error('Invalid saved provider job state. The original state has been left intact.');
       return value;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return freshWorkspace();
       throw error;
     }
+  }
+
+  /**
+   * Removes the temporary files of saves interrupted between writing and renaming (a killed process, power loss). Only this directory's owning
+   * server writes them, so it calls this before its first save. Regular files with exactly save()'s name pattern only; errors are ignored.
+   */
+  async removeInterruptedSaves(): Promise<void> {
+    const entries = await readdir(this.directory, { withFileTypes: true }).catch(() => []);
+    await Promise.all(entries.filter((entry) => entry.isFile() && /^\.workspace-[0-9a-f-]{36}\.tmp$/.test(entry.name)).map((entry) => unlink(join(this.directory, entry.name)).catch(() => {})));
   }
 
   async save(value: PersistedWorkspace): Promise<void> {
