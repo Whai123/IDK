@@ -583,6 +583,9 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     records.push(evidence('Isolated task revision', `Base revision: ${baseRevision}\nWorktree: ${workspacePath}`, 'command'));
     const submodulesBefore = await populatedSubmodules(runner, gitDir, workspacePath!);
     const before = await snapshotWorkspace(workspacePath!, gitDir, runner);
+    // A pause or shutdown during the checks above ends the run here, before any CLI starts in the worktree. runCommand would not spawn either, but
+    // the run would then report the worktree changed. Nothing is awaited between this check and the launch.
+    if (input.signal?.aborted) return failure('Task interrupted before launch.');
     launched = true;
     const result = await runner(input.provider, RUN_ARGS[input.provider], {
       // The checks above went by path, and a process that can write tmpdir() can still swap the worktree, or its mkdtemp directory, for a symlink to

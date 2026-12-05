@@ -956,6 +956,16 @@ test('an inherited run that changes only files inside a populated submodule stil
     assert.equal(inherited.comparisonIncomplete, true, 'the change is beyond the comparison, so it is not reported as observed');
     assert.ok(inherited.evidence?.some(item => item.label === 'Submodule contents not inspected' && item.source === 'observed' && item.detail.includes('sub')));
     assert.ok(inherited.evidence?.some(item => item.label === 'Task workspace comparison' && item.detail.includes('comparison was incomplete')));
+    // A pause or shutdown that aborts a run after it adopts this worktree and before its CLI launches starts nothing there, so although no
+    // comparison here can be complete, the run reports the worktree unchanged.
+    const controller = new AbortController();
+    let launches = 0;
+    const aborted = await runProviderTask({ ...input(path, providerRunner(async (_command, _args, options) => { launches++; return runCommand('true', [], options); })), upstreamWorkspacePath: result.workspacePath, signal: controller.signal, onWorkspace: () => { controller.abort(); } });
+    assert.equal(launches, 0, 'no CLI was launched');
+    assert.equal(aborted.interrupted, true);
+    assert.equal(aborted.workspacePath, result.workspacePath);
+    assert.equal(aborted.worktreeChanged, false);
+    assert.ok(!aborted.comparisonIncomplete);
     // An uninitialised submodule is an empty directory and leaves the comparison complete.
     const fresh = await runProviderTask(input(path, providerRunner(async () => ({ exitCode: 0, stdout: completedReport, stderr: '' }))));
     try {

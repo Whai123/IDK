@@ -13,6 +13,7 @@ import { LIMITS } from '../src/lib/limits.ts';
 import { worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 import type { WorkspaceState } from '../src/lib/types.ts';
 import { fixture, task, waitFor } from './helpers/engine-fixture.ts';
+import { commitSubmodule } from './helpers/git-escape.ts';
 
 const openDecisionFor = (state: WorkspaceState, taskId: string) => state.decisions.find((decision) => decision.status === 'open' && decision.taskIds.includes(taskId));
 const refused = (status: number, pattern?: RegExp) => (error: unknown) => error instanceof ActionError && error.status === status && (!pattern || pattern.test(error.message));
@@ -416,4 +417,33 @@ test('with the real provider runner, pre-launch refusals keep the prerequisite a
   assert.equal(executions, 1); assert.equal(find('docs').workspacePath, worktree);
   assert.equal(find('build').status, 'review');
   const evidence = rereviews(engine.getState(), 'build'); assert.equal(evidence.length, 1); assert.match(evidence[0].detail, /changed this retained worktree/);
+});
+
+test('with the real provider runner, a pause after a follow-up adopts the prerequisite worktree and before its CLI launches keeps the prerequisite accepted', async (t) => {
+  // build's worktree has checked-out submodule content, so no before/after comparison of it is complete: only a CLI that never launched leaves it unchanged.
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'startup-team-task-'))), worktree = join(base, 'workspace'); t.after(() => rm(base, { recursive: true, force: true }));
+  const outside = await mkdtemp(join(tmpdir(), 'startup-outside-test-')); t.after(() => rm(outside, { recursive: true, force: true }));
+  const { engine, adapters, repo } = await fixture(t, { tasks: [task('build', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: worktree }), task('docs', { dependsOn: ['build'] })] });
+  const vcs = async (args: string[], cwd = repo) => { const result = await runCommand('git', args, { cwd, timeoutMs: 5000 }); assert.equal(result.exitCode, 0, result.stderr); };
+  await vcs(['init', '-q']); await writeFile(join(repo, 'README.md'), '# Fixture\n'); await vcs(['add', 'README.md']);
+  await vcs(['-c', 'user.name=Worktree Fixture', '-c', 'user.email=worktree@example.test', 'commit', '-qm', 'Fixture']);
+  await commitSubmodule(repo, join(outside, 'library'));
+  await vcs(['worktree', 'add', '--detach', worktree, 'HEAD']);
+  await vcs(['clone', '-q', `--separate-git-dir=${join(worktree, '.subgit')}`, join(outside, 'library'), join(worktree, 'sub')], worktree);
+  let runs = 0, finished = 0, executions = 0;
+  // The founder pauses docs once the engine has saved the adopted worktree, while the run checks and snapshots it.
+  adapters.runProviderTask = async (input) => {
+    runs++;
+    const result = await runProviderTask({ ...input, onWorkspace: async (path) => { await input.onWorkspace!(path); await engine.dispatch({ type: 'task_action', taskId: 'docs', action: 'pause' }); }, commandRunner: stubProviders(() => true, async () => { executions++; return { exitCode: 0, stdout: '', stderr: '' }; }) });
+    finished++; return result;
+  };
+  const find = (id: string) => engine.getState().tasks.find((item) => item.id === id)!;
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
+  await engine.dispatch({ type: 'task_action', taskId: 'docs', action: 'start' });
+  await waitFor(() => finished === 1 && engine.getState().runtime.activeTaskId === null && engine.getState().activity.some((item) => item.title === 'Interrupted output retained'));
+  assert.equal(runs, 1); assert.equal(executions, 0, 'no CLI was launched');
+  assert.equal(find('docs').status, 'paused');
+  assert.equal(find('build').status, 'done');
+  assert.deepEqual(rereviews(engine.getState(), 'build'), []);
+  assert.ok(!engine.getState().activity.some((item) => item.title === 'Prior acceptance invalidated'));
 });
