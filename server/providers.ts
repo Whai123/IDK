@@ -596,6 +596,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       timeoutMs: Math.min(Math.max(input.timeoutMs ?? 300_000, 1000), 3_600_000),
       outputLimitBytes: Math.min(Math.max(input.outputLimitBytes ?? 4 * 1024 * 1024, 1024), 8 * 1024 * 1024),
     });
+    // No CLI started, but something swapped the worktree's path, so `launched` stays set: prior acceptance of this worktree needs review again.
     if (result.cwdChanged) return failure('The task worktree’s path changed just before its provider was to start, for example to a symlink to another directory, so no provider was started. Review the retained worktree.');
     records.push(evidence('Native provider process', `${input.provider} exited ${result.exitCode ?? 'without an exit code'}${result.interrupted ? '; interrupted' : ''}${result.timedOut ? '; timed out' : ''}${result.truncated ? '; output limit reached' : ''}. This records the provider process, not successful tests.`, 'command'));
     records.push(...commandEvidence(result.stdout));
