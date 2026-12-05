@@ -13,7 +13,7 @@ import { canonicalWorktreePath, settleProviderKills } from './providers.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
-type ProviderResult = { exitCode: number | null; stdout: string; stderr: string; workspacePath?: string; workspaceGitDir?: string; interrupted?: boolean; timedOut?: boolean; truncated?: boolean; worktreeChanged?: boolean; upstreamMissing?: boolean; evidence?: Evidence[]; error?: string; directionRequest?: { question: string; options?: { id: string; label: string; description: string }[]; recommendationId?: string }; blockedReason?: string };
+type ProviderResult = { exitCode: number | null; stdout: string; stderr: string; workspacePath?: string; workspaceGitDir?: string; interrupted?: boolean; timedOut?: boolean; truncated?: boolean; worktreeChanged?: boolean; comparisonIncomplete?: boolean; upstreamMissing?: boolean; evidence?: Evidence[]; error?: string; directionRequest?: { question: string; options?: { id: string; label: string; description: string }[]; recommendationId?: string }; blockedReason?: string };
 export interface EngineAdapters {
   inspectRepository(path: string): Promise<Inspection>;
   checkProviders(): Promise<ProviderStatus[]>;
@@ -153,16 +153,19 @@ export class WorkspaceEngine {
     const running = live.tasks.filter((task) => task.status === 'running');
     for (const task of running) { task.status = 'paused'; task.updatedAt = engine.time(); engine.data.pausedFrom[task.id] = 'queued'; }
     // A job records the worktree it adopts before its CLI starts and its result clears the record, so one left here belongs to a job the server stopped
-    // before its result was saved (its task is running, or paused by close()). Keep that worktree as the task's own, so resume continues there and
-    // remove_worktree reaches it, say so in observed evidence, and send done tasks that record it back to review, as the job's result would have.
+    // before its result was saved. Its task is running, or paused by close(); or a pause or dismiss aborted the job and the server stopped while the job
+    // tore down, after the task was paused, dismissed, or resumed (or released by a direction answer). Keep that worktree as the task's own, so resume
+    // continues there and remove_worktree reaches it, say so in observed evidence, and send done tasks that record it back to review, as the job's
+    // result would have. A task resumed during that teardown is held again, so the founder confirms after checking the worktree, as for a running task.
     const interrupted: Task[] = [];
     for (const [id, recorded] of Object.entries(engine.data.jobWorkspaces ?? {})) {
       const task = live.tasks.find((item) => item.id === id); if (!task) continue;
-      const path = await canonicalWorktreePath(recorded), at = engine.time();
+      const path = await canonicalWorktreePath(recorded), at = engine.time(), closed = terminal.has(task.status);
       // onWorkspace saved the task's registration with this worktree; one recorded for another worktree does not cover it.
       if (task.workspacePath !== path) delete task.workspaceGitDir;
+      if (!closed && task.status !== 'paused') { engine.data.pausedFrom[task.id] = task.status; task.status = 'paused'; }
       task.workspacePath = path; task.updatedAt = at; interrupted.push(task);
-      task.evidence.push({ id: randomUUID(), label: 'Interrupted provider job', detail: `The server stopped while a provider job ran in this worktree, before the job's result was recorded: ${path}\nChanges the job made there have not been reviewed, and no exit code, diff or final report was captured. After an unclean stop its native CLI may still be running there; make sure it has stopped, then review the worktree before resuming. Resuming continues in this worktree.`, kind: 'command', source: 'observed', recordedAt: at });
+      task.evidence.push({ id: randomUUID(), label: 'Interrupted provider job', detail: `The server stopped while a provider job ran in this worktree, before the job's result was recorded: ${path}\nChanges the job made there have not been reviewed, and no exit code, diff or final report was captured. After an unclean stop its native CLI may still be running there; make sure it has stopped, then review the worktree${closed ? '.' : ' before resuming. Resuming continues in this worktree.'}`, kind: 'command', source: 'observed', recordedAt: at });
       for (const shared of live.tasks.filter((item) => item.id !== task.id && item.status === 'done' && item.workspacePath === path)) {
         shared.status = 'review'; shared.updatedAt = at;
         shared.evidence.push({ id: randomUUID(), label: 'Acceptance needs another review', detail: `A provider job for “${task.title}” ran in this retained worktree when the server stopped, and its changes were not reviewed. Prior acceptance no longer covers its current contents.`, kind: 'diff', source: 'observed', recordedAt: at });
@@ -172,7 +175,8 @@ export class WorkspaceEngine {
     delete engine.data.jobWorkspaces;
     const recovered = running.length > 0 || interrupted.length > 0;
     if (recovered) {
-      live.runtime.status = 'interrupted'; live.runtime.error = 'The server stopped during a provider job, before the job’s result was recorded. Its task is paused; check the worktree it records, if any, before resuming.'; live.runtime.activeTaskId = null;
+      const held = running.length > 0 || interrupted.some((task) => task.status === 'paused');
+      live.runtime.status = 'interrupted'; live.runtime.error = `The server stopped during a provider job, before the job’s result was recorded. ${held ? 'Its task is paused; check the worktree it records, if any, before resuming.' : 'Check the worktree it records before using it.'}`; live.runtime.activeTaskId = null;
       engine.activity(live, 'Interrupted work recovered', live.runtime.error);
     }
     // Older versions did not record repository findings in unstartedTaskIds. A finding that never ran a provider job (no agent evidence) and is
@@ -615,11 +619,13 @@ export class WorkspaceEngine {
           else task.status = 'review';
           state.runtime.error = task.status === 'failed' ? error ?? (result.interrupted ? 'Provider job interrupted.' : `Provider job exited ${result.exitCode ?? 'without a result'}.`) : null;
         }
-        // Only a run that adopted the upstream worktree reports it as workspacePath (also when it then failed); one refused before that never touched it.
+        // Only a run that adopted the upstream worktree reports it as workspacePath (also when it then failed); one refused before that never touched it,
+        // and one refused after adopting it but before its CLI started reports it unchanged. As in open() recovery, every other done task that records
+        // the worktree returns to review, not only this task's prerequisites. Only an observed change is worded as one.
         if (input!.upstreamWorkspacePath && result.workspacePath && result.worktreeChanged !== false) {
-          for (const parent of state.tasks.filter((item) => task.dependsOn.includes(item.id) && item.status === 'done' && item.workspacePath === input!.upstreamWorkspacePath)) {
-            parent.status = 'review'; parent.updatedAt = this.time(); parent.evidence.push({ id: randomUUID(), label: 'Acceptance needs another review', detail: result.worktreeChanged ? 'The downstream job changed this retained worktree. Prior acceptance no longer covers its current contents.' : 'The downstream job reused this worktree without a complete unchanged-content proof. Review its current contents before accepting again.', kind: 'diff', source: 'observed', recordedAt: this.time() });
-            this.activity(state, 'Prior acceptance invalidated', `${parent.title}: review the retained worktree after the downstream job.`, parent.departmentId);
+          for (const shared of state.tasks.filter((item) => item.id !== task.id && item.status === 'done' && item.workspacePath === input!.upstreamWorkspacePath)) {
+            shared.status = 'review'; shared.updatedAt = this.time(); shared.evidence.push({ id: randomUUID(), label: 'Acceptance needs another review', detail: result.worktreeChanged && !result.comparisonIncomplete ? `A later provider job for “${task.title}” changed this retained worktree. Prior acceptance no longer covers its current contents.` : `A later provider job for “${task.title}” reused this retained worktree without a complete unchanged-content proof. Review its current contents before accepting again.`, kind: 'diff', source: 'observed', recordedAt: this.time() });
+            this.activity(state, 'Prior acceptance invalidated', `${shared.title}: review the retained worktree after the job for “${task.title}”.`, shared.departmentId);
           }
         }
         if (!job.invalidated && task.status === 'review') this.createQA(state, task);

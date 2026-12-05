@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { ProviderStatus, WorkspaceState } from '../src/lib/types.ts';
+import type { ProviderStatus, Task, WorkspaceState } from '../src/lib/types.ts';
 import { WorkspaceEngine } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { runCommand } from '../server/providers.ts';
@@ -347,6 +347,106 @@ test('an unclean stop mid-job in an inherited worktree sends the done tasks that
     }
     assert.equal(byId('elsewhere').status, 'done', 'a task with another worktree keeps its acceptance');
   } finally { await restarted.close(); }
+});
+
+test('a job that changes an inherited worktree re-reviews the same done tasks whether it completes or the server stops uncleanly', async (t) => {
+  const shared = '/retained/shared';
+  const scenarios: Record<string, Task[]> = {
+    // A delivery QA task records the worktree it verified; the follow-up depends only on the delivery.
+    qa: [
+      task('accepted', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: shared }),
+      task('verified', { status: 'done', departmentId: 'engineering', agentId: 'agent-qa', dependsOn: ['accepted'], handoff: 'delivery', workspacePath: shared }),
+      task('elsewhere', { status: 'done', workspacePath: '/retained/elsewhere' }),
+      task('follow-up', { dependsOn: ['accepted'] }),
+    ],
+    // A chain in one worktree: the follow-up depends only on B, whose own prerequisite A records the same worktree.
+    chain: [task('A', { status: 'done', workspacePath: shared }), task('B', { status: 'done', dependsOn: ['A'], workspacePath: shared }), task('elsewhere', { status: 'done', workspacePath: '/retained/elsewhere' }), task('follow-up', { dependsOn: ['B'] })],
+  };
+  // Each earlier task's status and its re-review entries, which name the job's task in both paths.
+  const outcome = (state: WorkspaceState) => Object.fromEntries(state.tasks.filter((item) => item.id !== 'follow-up').map((item) => {
+    const entries = item.evidence.filter((entry) => entry.label === 'Acceptance needs another review');
+    return [item.id, `${item.status}: ${entries.length} re-review${entries.every((entry) => entry.source === 'observed' && entry.kind === 'diff' && /“follow-up”/.test(entry.detail)) ? '' : ' (unexpected wording)'}`];
+  }));
+  for (const [name, tasks] of Object.entries(scenarios)) {
+    const completed = await fixture(t, { tasks: structuredClone(tasks), run: async (input) => ({ exitCode: 0, stdout: 'Draft', stderr: '', workspacePath: input.upstreamWorkspacePath, worktreeChanged: true }) });
+    await completed.engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await completed.engine.dispatch({ type: 'task_action', taskId: 'follow-up', action: 'start' });
+    await waitFor(() => completed.engine.getState().tasks.find((item) => item.id === 'follow-up')!.status === 'review' && completed.engine.getState().runtime.activeTaskId === null);
+    const afterResult = outcome(completed.engine.getState());
+    const { run, recorded } = interruptedRun((input) => input.upstreamWorkspacePath!);
+    const interrupted = await fixture(t, { tasks: structuredClone(tasks), run });
+    await interrupted.engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await interrupted.engine.dispatch({ type: 'task_action', taskId: 'follow-up', action: 'start' });
+    await recorded;
+    const restarted = await WorkspaceEngine.open(interrupted.store, interrupted.adapters, { scheduler: false });
+    let afterRecovery: Record<string, string>;
+    try { afterRecovery = outcome(restarted.getState()); } finally { await restarted.close(); }
+    assert.deepEqual(afterResult, afterRecovery, `${name}: the job's result and recovery agree`);
+    const [first, second] = name === 'qa' ? ['accepted', 'verified'] : ['A', 'B'];
+    assert.deepEqual(afterResult, { [first]: 'review: 1 re-review', [second]: 'review: 1 re-review', elsewhere: 'done: 0 re-review' }, `${name}: every done task recording the changed worktree is re-reviewed`);
+  }
+});
+
+// A pause or dismiss is saved first and then aborts the job, which keeps tearing down (the process-group kill and its SIGKILL escalation, then the
+// diff and snapshot) until its result is saved. This job adopts a worktree and, once aborted, waits for finish() as such a teardown would.
+function teardownRun(workspace: (input: Parameters<EngineAdapters['runProviderTask']>[0]) => string) {
+  let adopted!: () => void; const recorded = new Promise<void>((resolve) => { adopted = resolve; });
+  let aborted!: () => void; const abortSeen = new Promise<void>((resolve) => { aborted = resolve; });
+  let finish!: () => void; const finished = new Promise<void>((resolve) => { finish = resolve; });
+  const run: EngineAdapters['runProviderTask'] = async (input) => {
+    await input.onWorkspace?.(workspace(input)); adopted();
+    await new Promise<void>((resolve) => input.signal.addEventListener('abort', () => resolve(), { once: true }));
+    aborted(); await finished;
+    return { exitCode: null, stdout: '', stderr: '', interrupted: true, workspacePath: workspace(input), worktreeChanged: true };
+  };
+  return { run, recorded, abortSeen, finish };
+}
+
+test('a task dismissed while its aborted job tears down is recovered after an unclean stop without resume wording', async (t) => {
+  const shared = '/retained/shared';
+  const { run, recorded, abortSeen, finish } = teardownRun((input) => input.upstreamWorkspacePath!);
+  const { engine, store, adapters } = await fixture(t, { run, tasks: [task('accepted', { status: 'done', departmentId: 'engineering', agentId: 'agent-engineer', workspacePath: shared }), task('follow-up', { dependsOn: ['accepted'] })] });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'follow-up', action: 'start' });
+  await recorded;
+  await engine.dispatch({ type: 'task_action', taskId: 'follow-up', action: 'pause' }); await abortSeen;
+  await engine.dispatch({ type: 'task_action', taskId: 'follow-up', action: 'dismiss' });
+  const saved = await store.load();
+  assert.equal(saved.live.tasks.find((item) => item.id === 'follow-up')?.status, 'dismissed'); assert.equal(saved.jobWorkspaces?.['follow-up'], shared, 'the job is still recorded while it tears down');
+  // The server stops uncleanly before the job's result is saved.
+  const restarted = await WorkspaceEngine.open(store, adapters, { scheduler: false });
+  try {
+    const state = restarted.getState(), byId = (id: string) => state.tasks.find((item) => item.id === id)!;
+    assert.equal(byId('follow-up').status, 'dismissed'); assert.equal(byId('follow-up').workspacePath, shared, 'removal still reaches the worktree');
+    const evidence = byId('follow-up').evidence.find((item) => item.label === 'Interrupted provider job');
+    assert.ok(evidence); assert.match(evidence.detail, /make sure it has stopped, then review the worktree\.$/); assert.doesNotMatch(evidence.detail, /resum/i, 'a dismissed task cannot be resumed');
+    assert.equal(state.runtime.status, 'interrupted'); assert.match(state.runtime.error ?? '', /server stopped/); assert.doesNotMatch(state.runtime.error ?? '', /paused|resum/i);
+    assert.equal(byId('accepted').status, 'review', 'a done task recording the worktree is still re-reviewed');
+  } finally { await restarted.close(); finish(); }
+});
+
+test('a task resumed while its aborted job tears down is held after an unclean stop until the founder resumes it again', async (t) => {
+  const retained = '/retained/resumed';
+  const { run, recorded, abortSeen, finish } = teardownRun(() => retained);
+  const { engine, store, adapters } = await fixture(t, { tasks: [task('resumed')], run });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'resumed', action: 'start' });
+  await recorded;
+  await engine.dispatch({ type: 'task_action', taskId: 'resumed', action: 'pause' }); await abortSeen;
+  await engine.dispatch({ type: 'task_action', taskId: 'resumed', action: 'resume' });
+  const saved = await store.load();
+  assert.equal(saved.live.tasks[0].status, 'queued'); assert.equal(saved.jobWorkspaces?.resumed, retained, 'the job is still recorded while it tears down');
+  // The server stops uncleanly before the job's result is saved; its CLI may still be running in the worktree.
+  const runs: Parameters<EngineAdapters['runProviderTask']>[0][] = [];
+  const restarted = await WorkspaceEngine.open(store, { ...adapters, runProviderTask: async (input) => { runs.push(input); return { exitCode: 0, stdout: 'Finished in the same worktree.', stderr: '', workspacePath: input.upstreamWorkspacePath, worktreeChanged: true }; } }, { scheduler: false });
+  try {
+    const state = restarted.getState(), recovered = state.tasks[0];
+    assert.equal(recovered.status, 'paused', 'the founder confirms after checking the worktree, as for a running task');
+    assert.equal((await store.load()).pausedFrom.resumed, 'queued');
+    assert.match(recovered.evidence.find((item) => item.label === 'Interrupted provider job')?.detail ?? '', /Resuming continues in this worktree\./);
+    assert.match(state.runtime.error ?? '', /Its task is paused/);
+    await restarted.tick(); await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(runs.length, 0, 'no provider starts in the worktree on the first scheduler tick'); assert.equal(restarted.getState().tasks[0].status, 'paused');
+    await restarted.dispatch({ type: 'task_action', taskId: 'resumed', action: 'resume' });
+    await waitFor(() => restarted.getState().tasks[0].status === 'review');
+    assert.equal(runs.length, 1); assert.equal(runs[0].upstreamWorkspacePath, retained, 'resume continues in that worktree');
+  } finally { await restarted.close(); finish(); }
 });
 
 test('the worktree a job adopts is saved before its CLI runs, and forgotten again when the job reports it gone', async (t) => {

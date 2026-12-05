@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { ActionError, validateAction, WorkspaceEngine } from '../server/engine.ts';
@@ -336,10 +336,12 @@ test('a follow-up refused before it adopts the prerequisite worktree keeps the p
 
 test('a follow-up that adopted the prerequisite worktree sends it back to review unless it proves the contents unchanged', async (t) => {
   // Each follow-up continues in build's worktree. An adopted run reports that worktree as its workspacePath, also when it then fails.
+  // Only an observed change is worded as one: an incomplete comparison (checked-out submodule content), or a run that failed after its CLI started, is not.
   const results: Record<string, Omit<RunResult, 'workspacePath'>> = {
     unproven: { exitCode: 0, stdout: 'Draft', stderr: '' },
     changed: { exitCode: 0, stdout: 'Draft', stderr: '', worktreeChanged: true },
-    crashed: { exitCode: null, stdout: '', stderr: '', error: 'Task runner failed. Any created worktree was retained for inspection.', worktreeChanged: true },
+    incomplete: { exitCode: 0, stdout: 'Draft', stderr: '', worktreeChanged: true, comparisonIncomplete: true },
+    crashed: { exitCode: null, stdout: '', stderr: '', error: 'Task runner failed. Any created worktree was retained for inspection.', worktreeChanged: true, comparisonIncomplete: true },
     unchanged: { exitCode: 0, stdout: 'Draft', stderr: '', worktreeChanged: false },
   };
   const { engine, calls } = await fixture(t, {
@@ -348,21 +350,21 @@ test('a follow-up that adopted the prerequisite worktree sends it back to review
   });
   const build = () => engine.getState().tasks[0];
   await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } });
-  for (const [index, [id, detail]] of ([['unproven', /without a complete unchanged-content proof/], ['changed', /changed this retained worktree/], ['crashed', /changed this retained worktree/]] as const).entries()) {
+  for (const [index, [id, detail]] of ([['unproven', /without a complete unchanged-content proof/], ['changed', /changed this retained worktree/], ['incomplete', /without a complete unchanged-content proof/], ['crashed', /without a complete unchanged-content proof/]] as const).entries()) {
     await engine.dispatch({ type: 'task_action', taskId: id, action: 'start' });
     await waitFor(() => build().status === 'review' && engine.getState().runtime.activeTaskId === null);
     assert.equal(calls.at(-1)?.upstreamWorkspacePath, '/retained/build');
     const evidence = rereviews(engine.getState(), 'build');
     assert.equal(evidence.length, index + 1, `${id} adds one re-review entry`);
-    assert.match(evidence[index].detail, detail); assert.equal(evidence[index].source, 'observed'); assert.equal(evidence[index].kind, 'diff');
+    assert.match(evidence[index].detail, detail); assert.doesNotMatch(evidence[index].detail, id === 'changed' ? /unchanged-content proof/ : /changed this/); assert.equal(evidence[index].source, 'observed'); assert.equal(evidence[index].kind, 'diff');
     // Re-accepting lets the next follow-up start.
     await engine.dispatch({ type: 'task_action', taskId: 'build', action: 'accept' });
   }
-  assert.equal(engine.getState().activity.filter((item) => item.title === 'Prior acceptance invalidated').length, 3);
+  assert.equal(engine.getState().activity.filter((item) => item.title === 'Prior acceptance invalidated').length, 4);
   await engine.dispatch({ type: 'task_action', taskId: 'unchanged', action: 'start' });
   await waitFor(() => engine.getState().tasks.find((item) => item.id === 'unchanged')!.status === 'review');
   assert.equal(build().status, 'done', 'a run that proves the worktree unchanged keeps the acceptance');
-  assert.equal(rereviews(engine.getState(), 'build').length, 3);
+  assert.equal(rereviews(engine.getState(), 'build').length, 4);
 });
 
 // Answers the provider CLI's version and auth checks, forwards other commands to the real runner, and calls `execute` in place of a model CLI.
@@ -396,8 +398,20 @@ test('with the real provider runner, pre-launch refusals keep the prerequisite a
   await attempt('failed');
   assert.match(find('docs').artifact, /Sign in using the native CLI/);
   assert.equal(executions, 0); assert.equal(find('build').status, 'done'); assert.deepEqual(rereviews(engine.getState(), 'build'), []);
-  // Signed in again, the follow-up runs in the inherited worktree and adds a file there.
+  // Signed in again, but the worktree's .git file no longer names its registered gitdir (an earlier agent rewrote it, or the repository folder moved).
+  // That is refused after the worktree is adopted and before any CLI starts in it, so the prerequisite keeps its acceptance on every retry.
   signedIn = true;
+  const pointer = await readFile(join(worktree, '.git'), 'utf8');
+  await writeFile(join(worktree, '.git'), `gitdir: ${join(base, 'elsewhere')}\n`);
+  for (let retry = 0; retry < 2; retry++) {
+    await attempt('failed');
+    assert.match(engine.getState().runtime.error ?? '', /does not point to the Git directory registered for it/);
+    assert.equal(find('build').status, 'done', `retry ${retry} keeps the acceptance`);
+  }
+  assert.equal(executions, 0); assert.deepEqual(rereviews(engine.getState(), 'build'), []);
+  assert.ok(!engine.getState().activity.some((item) => item.title === 'Prior acceptance invalidated'));
+  // Once the .git file is repaired, the follow-up runs in the inherited worktree and adds a file there.
+  await writeFile(join(worktree, '.git'), pointer);
   await attempt('review');
   assert.equal(executions, 1); assert.equal(find('docs').workspacePath, worktree);
   assert.equal(find('build').status, 'review');

@@ -371,6 +371,7 @@ test('accepted predecessor content reaches the next role in a validated retained
     assert.equal(accepted.exitCode, 0);
     assert.equal(result.worktreeChanged, true);
     assert.equal(accepted.worktreeChanged, false);
+    assert.equal(accepted.comparisonIncomplete, false);
     const rejected = await runProviderTask({ ...input(path, successor), upstreamWorkspacePath: foreign });
     assert.match(rejected.error ?? '', /not a worktree/);
     assert.equal(rejected.workspacePath, undefined);
@@ -398,6 +399,12 @@ test('a run reports the worktree it adopts, fresh or inherited, before its nativ
     const rejected = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: foreign, onWorkspace });
     assert.match(rejected.error ?? '', /not a worktree/);
     assert.deepEqual(events, [], 'a run that adopts no worktree reports none');
+    // A save that fails after adoption ends the run before launch: it reports the worktree, but nothing ran in it.
+    const unsaved = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: result.workspacePath, onWorkspace: async () => { throw new Error('No space left on device.'); } });
+    assert.match(unsaved.error ?? '', /Task runner failed/);
+    assert.deepEqual(events, [], 'no CLI started');
+    assert.equal(unsaved.workspacePath, result.workspacePath);
+    assert.equal(unsaved.worktreeChanged, false);
   } finally { await cleanup(path, result); await cleanup(foreign); }
 });
 
@@ -431,6 +438,7 @@ test('incomplete workspace snapshots conservatively require renewed review', asy
     };
     result = await runProviderTask(input(path, runner));
     assert.equal(result.worktreeChanged, true);
+    assert.equal(result.comparisonIncomplete, true, 'no change was observed, so a caller does not claim one');
     assert.ok(result.evidence?.some(item => item.label === 'Task workspace comparison' && item.detail.includes('comparison was incomplete')));
   } finally { await cleanup(path, result); }
 });
@@ -879,6 +887,7 @@ test('an agent that rewrites its worktree .git pointer cannot make the server ru
     assert.ok(result.evidence?.some(item => item.label === 'Worktree Git identity changed' && item.source === 'observed'));
     assert.ok(result.evidence?.some(item => item.label === 'Task workspace comparison' && item.detail.includes('comparison was incomplete')));
     assert.equal(result.worktreeChanged, true);
+    assert.equal(result.comparisonIncomplete, false, 'the changed .git file is an observed change');
     assert.match(result.error ?? '', /\.git file/);
     assert.equal((await runCommand('git', ['status', '--porcelain'], { cwd: path })).stdout, '');
     // A successor never starts a CLI, whose own git commands would follow the rewritten pointer, in that worktree.
@@ -886,7 +895,9 @@ test('an agent that rewrites its worktree .git pointer cannot make the server ru
     const successor = await runProviderTask({ ...input(path, providerRunner(async () => { successorRuns++; return { exitCode: 0, stdout: completedReport, stderr: '' }; })), upstreamWorkspacePath: result.workspacePath });
     assert.match(successor.error ?? '', /does not point to the Git directory registered for it/);
     assert.equal(successorRuns, 0);
-    assert.equal(successor.worktreeChanged, true);
+    // No CLI ran in the adopted worktree, so a done predecessor recording it keeps its acceptance.
+    assert.equal(successor.workspacePath, result.workspacePath);
+    assert.equal(successor.worktreeChanged, false);
     assert.equal(await readFile(marker, 'utf8').catch(() => null), null);
   } finally { await cleanup(path, result); await rm(outside, { recursive: true, force: true }); }
 });
@@ -911,7 +922,7 @@ test('a successor never starts a CLI in a worktree whose .git file reaches the r
       await writeFile(join(workspace, '.git'), `gitdir: ${target}\n`);
       const successor = await runProviderTask({ ...input(path, launch), upstreamWorkspacePath: workspace });
       assert.match(successor.error ?? '', /does not point to the Git directory registered for it/, target);
-      assert.equal(successor.worktreeChanged, true);
+      assert.equal(successor.worktreeChanged, false);
     }
     assert.equal(launches, 1, 'no successor CLI started');
     // The spellings Git writes still launch: the absolute gitdir, or one relative to the worktree (worktree.useRelativePaths).
@@ -942,6 +953,7 @@ test('an inherited run that changes only files inside a populated submodule stil
     })), upstreamWorkspacePath: result.workspacePath });
     assert.equal(inherited.error, undefined);
     assert.equal(inherited.worktreeChanged, true, 'a done predecessor sharing the worktree must be re-reviewed');
+    assert.equal(inherited.comparisonIncomplete, true, 'the change is beyond the comparison, so it is not reported as observed');
     assert.ok(inherited.evidence?.some(item => item.label === 'Submodule contents not inspected' && item.source === 'observed' && item.detail.includes('sub')));
     assert.ok(inherited.evidence?.some(item => item.label === 'Task workspace comparison' && item.detail.includes('comparison was incomplete')));
     // An uninitialised submodule is an empty directory and leaves the comparison complete.
@@ -971,6 +983,7 @@ test('an agent that plants a gitfile in a submodule path cannot make the server 
     assert.ok(!result.evidence?.some(item => item.label === 'Worktree Git identity changed'));
     assert.equal(result.error, undefined);
     assert.equal(result.worktreeChanged, true);
+    assert.equal(result.comparisonIncomplete, false, 'the README change beside the submodule was observed');
   } finally { await cleanup(path, result); await rm(outside, { recursive: true, force: true }); }
 });
 

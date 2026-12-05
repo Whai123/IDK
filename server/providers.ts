@@ -268,7 +268,7 @@ export interface ProviderTaskInput {
   /**
    * Called with the worktree this run adopted (fresh once Git has created it, or the validated inherited one) and the gitdir registered for it, and
    * awaited before the native CLI starts, so the caller can save them: an unclean server stop while the CLI runs then cannot lose the worktree it
-   * edits. A rejection ends the run before launch, as a runner failure that reports the worktree.
+   * edits. A rejection ends the run before launch, as a runner failure that reports the worktree, unchanged.
    */
   onWorkspace?: (workspacePath: string, gitDir: string) => void | Promise<void>;
 }
@@ -281,8 +281,10 @@ export interface ProviderTaskResult extends CommandResult {
   error?: string;
   directionRequest?: { question: string; options?: Array<{ id: string; label: string; description: string }>; recommendationId?: string };
   blockedReason?: string;
-  /** Includes tracked diffs and untracked file metadata; true also means comparison was incomplete. */
+  /** Includes tracked diffs and untracked file metadata; true also means comparison was incomplete. False when the run reports a worktree it adopted but ended before its native CLI started there. */
   worktreeChanged?: boolean;
+  /** worktreeChanged is true only because the before/after comparison was incomplete, or never made after the CLI started, with no change observed. */
+  comparisonIncomplete?: boolean;
   /** The upstreamWorkspacePath worktree does not exist, so a caller can stop offering it. */
   upstreamMissing?: boolean;
 }
@@ -523,8 +525,9 @@ async function discardFailedAdd(directory: string, workspace: string, repoPath: 
 export async function runProviderTask(input: ProviderTaskInput): Promise<ProviderTaskResult> {
   const runner = withCwdCheck(input.commandRunner ?? runCommand);
   const records: Evidence[] = [];
-  let workspacePath: string | undefined, workspaceGitDir: string | undefined;
-  const failure = (error: string): ProviderTaskResult => ({ exitCode: null, stdout: '', stderr: '', error, workspacePath, ...(workspacePath && workspaceGitDir ? { workspaceGitDir } : {}), evidence: records, worktreeChanged: workspacePath ? true : undefined, interrupted: input.signal?.aborted ?? false });
+  let workspacePath: string | undefined, workspaceGitDir: string | undefined, launched = false;
+  // A failure after adoption reports the worktree unchanged if the native CLI never started there. Once it has, no comparison was made: changed, unobserved.
+  const failure = (error: string): ProviderTaskResult => ({ exitCode: null, stdout: '', stderr: '', error, workspacePath, ...(workspacePath && workspaceGitDir ? { workspaceGitDir } : {}), evidence: records, worktreeChanged: workspacePath ? launched : undefined, comparisonIncomplete: workspacePath && launched ? true : undefined, interrupted: input.signal?.aborted ?? false });
   const upstreamMissing = (error: string): ProviderTaskResult => ({ ...failure(error), upstreamMissing: true });
   try {
     if (!Object.hasOwn(RUN_ARGS, input.provider)) return failure('Unsupported provider.');
@@ -580,6 +583,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     records.push(evidence('Isolated task revision', `Base revision: ${baseRevision}\nWorktree: ${workspacePath}`, 'command'));
     const submodulesBefore = await populatedSubmodules(runner, gitDir, workspacePath!);
     const before = await snapshotWorkspace(workspacePath!, gitDir, runner);
+    launched = true;
     const result = await runner(input.provider, RUN_ARGS[input.provider], {
       // The checks above went by path, and a process that can write tmpdir() can still swap the worktree, or its mkdtemp directory, for a symlink to
       // another worktree before the CLI changes into it: the CLI starts only in the directory at this exact canonical path, and stays there.
@@ -611,9 +615,11 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     // Before or after the run, checked-out submodule content is beyond the comparison, so it cannot show that the worktree stayed the same.
     const comparisonIncomplete = before === null || after === null || [submodulesBefore, submodules].some(list => list === null || list.length > 0);
     const worktreeChanged = comparisonIncomplete || before !== after;
+    // A changed .git file, or snapshots that both exist and differ, is an observed change even when the comparison is incomplete.
+    const changeObserved = identityChanged || (before !== null && after !== null && before !== after);
     records.push(evidence('Task workspace comparison', comparisonIncomplete ? 'Before/after Git diff or untracked-file metadata comparison was incomplete. Treat the workspace as changed and require renewed review.' : worktreeChanged ? 'The tracked diff or untracked-file metadata changed during this task. Re-review inherited delivery work before acceptance.' : 'The tracked diff and untracked-file metadata were unchanged during this task. This does not prove tests passed and excludes Git-ignored files.', 'command'));
     return {
-      ...result, workspacePath, workspaceGitDir, evidence: records, directionRequest: report?.directionRequest, worktreeChanged,
+      ...result, workspacePath, workspaceGitDir, evidence: records, directionRequest: report?.directionRequest, worktreeChanged, comparisonIncomplete: worktreeChanged && !changeObserved,
       blockedReason: report?.invalidDirection ? 'Malformed founder direction request: a valid question and summary are required before continuing.' : report?.status === 'blocked' ? report.summary : undefined,
       error: identityChanged ? 'The agent changed the worktree’s .git file during the task, so the worktree’s Git identity is no longer trusted. Review the retained worktree.' : result.timedOut ? 'Provider task reached its time limit; partial work was retained.' : result.truncated ? 'Provider output reached its limit; partial work was retained.' : result.exitCode !== 0 && !result.interrupted ? 'Provider task did not exit successfully. Review its output and retained worktree.' : report?.invalidDirection ? 'Agent requested founder direction without a valid question and summary. Review its report before restarting the task.' : undefined,
     };
