@@ -622,3 +622,177 @@ test('a live task worktree is removed from the workbench only after an explicit 
   await expect(dialog.getByRole('button', { name: /Remove worktree/ })).toHaveCount(0);
   expect(posted).toHaveLength(2);
 });
+
+test('live updates resume after the event stream is refused once', async ({ page, request }) => {
+  // The dev proxy answers 502 while the API starts or restarts, and a non-200 reply closes an EventSource for good.
+  let refusals = 0;
+  await page.route('**/api/events', async route => {
+    if (refusals === 0) { refusals++; await route.fulfill({ status: 502, contentType: 'text/plain', body: 'Bad gateway' }); return; }
+    await route.continue();
+  });
+  await page.goto('/');
+  await expect(page.locator('.connection-status')).toHaveText('Connected');
+  expect(refusals).toBe(1);
+  const name = 'Renamed after the stream recovered';
+  await act(request, { type: 'rename_company', name });
+  await expect(page.locator('.breadcrumb-company')).toHaveText(name);
+});
+
+async function refuseCreateTask(page: Page, request: APIRequestContext) {
+  const marketer = (await state(request)).agents.find(agent => agent.enabled && agent.departmentId === 'marketing')!;
+  expect(marketer).toBeDefined();
+  await mission(page);
+  await page.getByRole('button', { name: 'Create task', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Task title', { exact: true }).fill('Owner from another department');
+  await dialog.getByLabel('Task description', { exact: true }).fill('The server refuses an owner outside the chosen department.');
+  await dialog.getByLabel('Department', { exact: true }).selectOption('engineering');
+  await dialog.getByLabel('Owner', { exact: true }).selectOption(marketer.id);
+  await dialog.getByRole('button', { name: 'Create proposal', exact: true }).click();
+  return dialog;
+}
+
+test('a refusal for an action taken in a dialog is shown, announced and dismissable inside that dialog', async ({ page, request }) => {
+  await page.goto('/');
+  const dialog = await refuseCreateTask(page, request);
+  // Everything outside a modal dialog sits under its backdrop and is inert, so the notice must be inside the dialog.
+  const alert = dialog.getByRole('alert');
+  await expect(alert).toHaveText('Choose an enabled teammate in this department.');
+  await expect(alert).toBeInViewport();
+  expect(await alert.evaluate(element => { const box = element.getBoundingClientRect(); return element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)); })).toBe(true);
+  await alert.getByRole('button', { name: 'Dismiss notification', exact: true }).click();
+  await expect(page.locator('.toast')).toHaveCount(0);
+  await expect(dialog.getByLabel('Task title', { exact: true })).toHaveValue('Owner from another department');
+  // With no dialog open, a notice is still shown in the page.
+  await dialog.getByRole('button', { name: 'Close dialog', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: 'Play sample step', exact: true }).click();
+  await expect(page.locator('#app > .toast')).toBeVisible();
+});
+
+test('keyboard focus returns to the action button once the workspace responds', async ({ page }) => {
+  await page.goto('/');
+  const toggle = page.locator('#pause-team');
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveText('Pause team');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveText('Resume team');
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(toggle).toBeFocused();
+  // An action that closes its dialog returns focus to the control that opened the dialog.
+  await page.locator('#edit-mission').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Company mission', { exact: true }).fill('Help a new contributor install this repository in two minutes.');
+  await dialog.getByRole('button', { name: 'Save mission', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.busy-indicator')).toHaveCount(0);
+  await expect(page.locator('#edit-mission')).toBeFocused();
+});
+
+test('an unsaved Sample settings choice does not carry into the Live workspace', async ({ page, request }) => {
+  await act(request, { type: 'set_mode', mode: 'live' });
+  const original = (await state(request)).config;
+  await act(request, { type: 'set_mode', mode: 'demo' });
+  try {
+    await page.goto('/');
+    await settings(page);
+    await page.getByLabel('Company name', { exact: true }).fill('A sample company name draft');
+    await page.locator('#provider-runs').check();
+    await page.getByRole('button', { name: 'Save runtime settings', exact: true }).click();
+    await expect(page.locator('.toast-error')).toHaveText('Provider execution is unavailable in sample replay.');
+    await page.getByRole('button', { name: 'Dismiss notification', exact: true }).click();
+    const live = page.getByRole('group', { name: 'Workspace mode', exact: true }).getByRole('button', { name: 'Live', exact: true });
+    await live.click();
+    await expect(live).toHaveAttribute('aria-pressed', 'true');
+    const snapshot = await state(request);
+    expect(snapshot.config.allowProviderRuns).toBe(false);
+    await expect(page.locator('#provider-runs')).not.toBeChecked();
+    await expect(page.getByLabel('Company name', { exact: true })).toHaveValue(snapshot.company.name);
+    await page.getByLabel('Run interval (seconds)', { exact: true }).fill(String(original.cycleSeconds + 1));
+    await page.getByRole('button', { name: 'Save runtime settings', exact: true }).click();
+    await expect.poll(async () => (await state(request)).config.cycleSeconds).toBe(original.cycleSeconds + 1);
+    expect((await state(request)).config.allowProviderRuns).toBe(false);
+  } finally {
+    await act(request, { type: 'set_mode', mode: 'live' });
+    await act(request, { type: 'set_config', config: { allowProviderRuns: original.allowProviderRuns, autoInspect: original.autoInspect, cycleSeconds: original.cycleSeconds } });
+  }
+});
+
+test('revising after a mission change asks for the revisions and records them with that choice', async ({ page, request }) => {
+  await act(request, { type: 'set_mission', mission: 'Help a new contributor install this repository in two minutes.' });
+  const decision = (await state(request)).decisions.find(item => item.status === 'open' && item.options.some(option => option.id === 'revise'))!;
+  expect(decision).toBeDefined();
+  const posted: unknown[] = [];
+  page.on('request', sent => { if (sent.method() === 'POST' && sent.url().endsWith('/api/actions')) posted.push(sent.postDataJSON()); });
+  await page.goto('/');
+  const card = page.getByTestId('decision-card').filter({ hasText: decision.title });
+  await card.locator('[data-option="revise"]').click();
+  const field = card.getByLabel('Your direction', { exact: true });
+  await expect(field).toBeFocused();
+  expect(posted).toEqual([]);
+  const revisions = 'Rewrite the onboarding checklist for the new mission first.';
+  await field.fill(revisions);
+  await card.getByRole('button', { name: 'Send direction', exact: true }).click();
+  await expect.poll(async () => (await state(request)).decisions.find(item => item.id === decision.id)?.status).toBe('resolved');
+  expect((await state(request)).decisions.find(item => item.id === decision.id)?.answer).toBe(`Revise before continuing: ${revisions}`);
+  expect(posted).toEqual([{ type: 'resolve_decision', decisionId: decision.id, optionId: 'revise', answer: revisions }]);
+});
+
+test('an unrelated update keeps an open dialog scrolled to the focused field', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1366, height: 700 });
+  await page.goto('/');
+  await mission(page);
+  await page.getByRole('button', { name: 'Create task', exact: true }).click();
+  const dialog = page.getByRole('dialog');
+  const toggle = dialog.getByLabel('Founder direction required', { exact: true });
+  await toggle.focus();
+  const before = await dialog.evaluate(element => { element.scrollTop = element.scrollHeight; (window as unknown as { replacedDialog: Element }).replacedDialog = element; return element.scrollTop; });
+  expect(before).toBeGreaterThan(0);
+  await act(request, { type: 'send_message', text: 'An update from elsewhere while the form is open.' });
+  await page.waitForFunction(() => document.querySelector('dialog') !== (window as unknown as { replacedDialog: Element }).replacedDialog);
+  expect(await dialog.evaluate(element => element.scrollTop)).toBe(before);
+  await expect(toggle).toBeFocused();
+  await expect(toggle).toBeInViewport();
+});
+
+test('a server notice stays after an earlier error toast would have expired', async ({ page, request }) => {
+  await page.clock.install();
+  await page.goto('/');
+  const dialog = await refuseCreateTask(page, request);
+  await expect(page.locator('.toast-error')).toHaveText('Choose an enabled teammate in this department.');
+  await dialog.getByLabel('Owner', { exact: true }).selectOption('');
+  await dialog.getByRole('button', { name: 'Create proposal', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const notice = page.locator('.toast');
+  await expect(notice).toHaveText('Work recorded. No provider was invoked.');
+  // The error toast's 10 s timer must not dismiss the later notice, which stays until dismissed or replaced.
+  await page.clock.runFor(11_000);
+  await expect(notice).toHaveText('Work recorded. No provider was invoked.');
+});
+
+test('long unbroken task and teammate text wraps instead of widening the page', async ({ page, request }) => {
+  const title = 'Fix src/components/onboarding/FirstRunChecklistController.tsx';
+  const created = await act(request, { type: 'create_task', title, description: 'Reported in https://github.com/northstar-studio/web-app/issues/1234#issuecomment-1987654321 by a customer.', departmentId: 'engineering', priority: 'medium', dependsOn: [], requiresDirection: false });
+  const task = created.tasks.find(item => item.title === title)!;
+  const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
+  await mission(page);
+  await page.locator(`.mission-nodes [data-mission-task="${task.id}"]`).click();
+  const heading = page.getByTestId('mission-task-inspector').getByRole('heading', { name: title, exact: true });
+  await expect(heading).toBeVisible();
+  expect(await heading.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await overflow()).toBeLessThanOrEqual(1);
+  const agent = created.agents.find(item => item.departmentId === 'engineering')!;
+  const name = 'N'.repeat(LIMITS.agentNameChars);
+  await act(request, { type: 'update_agent', agentId: agent.id, name, role: 'R'.repeat(200) });
+  await page.setViewportSize({ width: 1366, height: 900 });
+  await page.getByRole('navigation', { name: 'Management', exact: true }).getByRole('button', { name: /^Team/ }).click();
+  await expect(page.getByRole('heading', { name, exact: true })).toBeVisible();
+  expect(await overflow()).toBeLessThanOrEqual(1);
+});

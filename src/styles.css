@@ -233,7 +233,7 @@ details .button { justify-self: end; }
 .dependency-list { display: grid; gap: 11px; }
 .dependency-row { display: flex; gap: 13px; align-items: center; padding: 11px 12px; border: 1px solid #2b3d563d; border-radius: 7px; background: #1b293c38; }
 .dependency-task { display: flex; flex-direction: column; gap: 5px; text-align: left; background: transparent; padding: 0; min-width: 170px; max-width: 34%; }
-.dependency-task strong { font-size: 10px; font-weight: 500; line-height: 1.6; color: #b1c1dd; }
+.dependency-task strong { font-size: 10px; font-weight: 500; line-height: 1.6; color: #b1c1dd; overflow-wrap: anywhere; }
 .dependency-connector { display: flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 8px; color: #6680a1; }
 .dependency-connector .icon { width: 15px; height: 15px; }
 .dependency-sources { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
@@ -284,8 +284,8 @@ details .button { justify-self: end; }
 .agent-disabled { opacity: .68; }
 .agent-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 17px; }
 .agent-avatar { display: inline-flex; align-items: center; justify-content: center; width: 37px; height: 37px; border-radius: 11px; background: #647dc41a; border: 1px solid #5e77b522; color: var(--dept-color); }
-.agent-card h3 { font-size: 16px; font-weight: 550; }
-.agent-role { font-size: 10px; color: #8ba0c2; line-height: 1.8; min-height: 37px; margin-top: 8px; }
+.agent-card h3 { font-size: 16px; font-weight: 550; overflow-wrap: anywhere; }
+.agent-role { font-size: 10px; color: #8ba0c2; line-height: 1.8; min-height: 37px; margin-top: 8px; overflow-wrap: anywhere; }
 .agent-card-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 15px; }
 .provider-pill { display: inline-flex; align-items: center; gap: 6px; color: #b0c0dc; font-size: 9px; background: #2736515c; border: 1px solid #53699130; padding: 5px 7px; border-radius: 5px; }
 .provider-symbol { font-size: 15px; line-height: 1; }
@@ -293,7 +293,7 @@ details .button { justify-self: end; }
 .codex-symbol { color: #9ed2c2; }
 .agent-provider-status { display: flex; align-items: center; gap: 6px; font-size: 8px; color: #9cabc3; border-top: 1px solid #2d3c5360; padding-top: 15px; margin: 15px 0; }
 .agent-provider-status > span:last-child { color: #647a9a; margin-left: auto; }
-.agent-card .button { font-size: 10px; min-height: 32px; background: #25334a55; }
+.agent-card .button { font-size: 10px; min-height: 32px; background: #25334a55; overflow-wrap: anywhere; }
 .info-note { display: flex; gap: 10px; padding: 20px; margin-top: 22px; border: 1px solid #30466355; border-radius: 8px; background: #1d2e4430; color: #7c95b7; }
 .info-note .icon { width: 17px; height: 17px; color: #8ba9d0; margin-top: 2px; }
 .info-note p { font-size: 10px; line-height: 1.8; }
@@ -404,6 +404,8 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .toast > .icon { width: 17px; height: 17px; }
 .toast .icon-button { color: #a4c7b7; width: 24px; height: 24px; }
 .toast-error { background: #392328; border-color: #976070; color: #ebbbc8; }
+/* While a modal is open the notice is rendered inside its <dialog> (outside it is inert), so it centres on the viewport. */
+.workspace-dialog .toast { left: 50%; }
 .busy-indicator { position: fixed; top: 0; left: 244px; right: 0; height: 2px; background: linear-gradient(90deg, transparent, #92acff, transparent); background-size: 50% 100%; animation: busy-slide 1s linear infinite; z-index: 110; }
 @keyframes busy-slide { from { background-position: -100% 0; } to { background-position: 200% 0; } }
 .loading-page { min-height: 100dvh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; background: radial-gradient(ellipse at center, #1c305b70, transparent 65%), #0b111e; padding: 30px; text-align: center; }
@@ -789,8 +791,8 @@ pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fon
 .mission-inspector-empty p { font-size: 10px; margin-top: 7px; line-height: 1.7; }
 .mission-inspector-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .mission-inspector-header > div { flex: 1; min-width: 0; }
-.mission-inspector-header h3 { font-size: 20px; letter-spacing: -.3px; color: #d0e0f9; font-weight: 550; line-height: 1.5; }
-.mission-inspector-header p { font-size: 11px; color: #91a9cc; line-height: 1.8; margin-top: 8px; }
+.mission-inspector-header h3 { font-size: 20px; letter-spacing: -.3px; color: #d0e0f9; font-weight: 550; line-height: 1.5; overflow-wrap: anywhere; }
+.mission-inspector-header p { font-size: 11px; color: #91a9cc; line-height: 1.8; margin-top: 8px; overflow-wrap: anywhere; }
 .mission-inspector-header .button { flex-shrink: 0; margin-top: 12px; }
 .mission-inspector-grid { display: grid; grid-template-columns: .9fr 1.4fr 1fr; gap: 25px; border-top: 1px solid #37517360; margin-top: 22px; padding-top: 21px; }
 .inspector-mini-label { color: #6e8cb5; font-size: 8px; letter-spacing: 1.4px; font-weight: 600; margin-bottom: 9px; }
@@ -891,6 +893,7 @@ select[multiple] option { padding: 6px; border-radius: 3px; font-size: 11px; }
 .workbench-eyebrow { font-size: 8px; letter-spacing: 1.4px; color: #708eb8; font-weight: 600; }
 .workbench-summary { padding: 17px 25px; background: #1929425c; border-bottom: 1px solid #31486661; }
 .workbench-summary > p:first-child { font-size: 11px; line-height: 1.8; color: #8eacd1; }
+.workbench-summary p { overflow-wrap: anywhere; }
 .workbench-meta { display: flex; align-items: center; gap: 17px; flex-wrap: wrap; margin-top: 11px; font-size: 9px; color: #6885ae; }
 .workbench-meta strong { color: #a9c4e9; font-weight: 500; }
 .workbench-sample-note { font-size: 8px; color: #738db7; display: flex; align-items: center; gap: 5px; margin-top: 9px; line-height: 1.8; }

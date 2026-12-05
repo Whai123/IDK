@@ -39,6 +39,10 @@ let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 let returnFocusId = '';
 const drafts: Record<string, string> = {};
 const expanded = new Set<string>();
+// The engine accepts 'revise' (after a mission change) only with an answer, so choosing it opens the card's direction form, which sends both.
+const optionNeedsAnswer = (optionId: string): boolean => optionId === 'revise';
+// Decision id → the option chosen in its card that waits for the founder's answer.
+const pendingOptions = new Map<string, string>();
 let officeHost: HTMLDivElement | null = null;
 type OfficeModule = typeof import('./office-scene');
 let officeController: ReturnType<OfficeModule['createOfficeScene']> | null = null;
@@ -115,26 +119,47 @@ function assertState(candidate: unknown): WorkspaceState {
   return s;
 }
 
+// Drafts of settings that belong to one workspace. Sample and Live keep separate settings, so a mode change discards them.
+const workspaceDrafts = ['auto-inspect', 'provider-runs', 'cycle-seconds', 'company-name', 'settings-mission', 'modal-mission', 'repo-path'];
+
+function adoptLiveState(next: WorkspaceState): void {
+  if (liveState && liveState.mode !== next.mode) workspaceDrafts.forEach(id => delete drafts[id]);
+  liveState = next;
+  if (!checkpoint) state = liveState;
+}
+
+// The busy render disables the focused button, which drops focus to <body>; the response render then has no id to restore.
+// A control in a dialog that has since closed is gone, so focus returns to the control that opened the dialog, as in closeModal().
+function restoreFocus(id: string, fromDialog: boolean): void {
+  if (document.activeElement !== document.body) return;
+  const target = fromDialog && !app.querySelector('dialog') ? returnFocusId : id;
+  if (target) document.getElementById(target)?.focus({ preventScroll: true });
+}
+
 async function requestAction(action: WorkspaceAction, clearDrafts: string[] = []): Promise<void> {
   if (busy) return;
   if (replaying()) { toast('Return to live before changing the workspace.', true); return; }
+  const focused = document.activeElement as HTMLElement | null;
+  const focusBack = focused?.id ?? '', fromDialog = !!focused?.closest('dialog');
   busy = true;
   render();
   try {
     const response = await fetch('/api/actions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action) });
     const payload = await response.json() as ActionResponse & { error?: string; message?: string };
     if (!response.ok) throw new Error(payload.error ?? payload.message ?? 'The action could not be completed.');
-    liveState = assertState(payload.state);
-    if (!checkpoint) state = liveState;
+    adoptLiveState(assertState(payload.state));
     clearDrafts.forEach(id => delete drafts[id]);
     if ((action.type === 'set_mission' && modal?.kind === 'mission') || action.type === 'update_agent' || action.type === 'add_agent' || action.type === 'create_task') modal = null;
-    if (payload.notice) notice = { text: payload.notice, error: false };
+    // An earlier toast's timer must not dismiss a server notice, which stays until dismissed or replaced.
+    if (payload.notice) { clearTimeout(noticeTimer); notice = { text: payload.notice, error: false }; }
     busy = false;
     render();
+    restoreFocus(focusBack, fromDialog);
     if (history || view === 'timeline') void loadHistory();
   } catch (error) {
     busy = false;
     toast(error instanceof Error ? error.message : 'Could not reach the workspace server.', true);
+    restoreFocus(focusBack, fromDialog);
   }
 }
 
@@ -144,8 +169,7 @@ async function load(): Promise<void> {
   try {
     const response = await fetch('/api/state');
     if (!response.ok) throw new Error('The workspace server is unavailable. Please try again.');
-    liveState = assertState(await response.json());
-    if (!checkpoint) state = liveState;
+    adoptLiveState(assertState(await response.json()));
     render();
   } catch (error) {
     loadError = error instanceof Error ? error.message : 'Could not load the workspace.';
@@ -225,7 +249,8 @@ function decisionPanel(): string {
   return `<section class="panel direction-panel">${panelHead('Needs your direction', 'alert', decisions.length, 'amber')}<div class="panel-body">${decisions.length ? decisions.map(d => {
     const recommended = d.options.find(o => o.id === d.recommendationId);
     const draftId = `direction-${d.id}`;
-    return `<article class="decision-card" data-testid="decision-card" data-decision-id="${esc(d.id)}"><div class="card-eyebrow"><span class="department-tag dept-${esc(d.departmentId)}">${esc(departmentName(d.departmentId))}</span>${sampleBadge(d.source === 'sample')}</div><h3>${esc(d.title)}</h3><p class="decision-context">${esc(d.context)}</p><div class="decision-options">${d.options.map(o => `<button class="decision-option ${o.id === d.recommendationId ? 'recommended' : ''}" data-decision="${esc(d.id)}" data-option="${esc(o.id)}"${disabled()}><span class="option-circle">${o.id === d.recommendationId ? icon('check') : ''}</span><span><span class="option-label">${esc(o.label)}${o.id === d.recommendationId ? '<span class="recommended-label">Recommended</span>' : ''}</span><span class="option-description">${esc(o.description)}</span></span>${icon('arrow')}</button>`).join('')}</div>${recommended ? `<div class="recommendation-note">${icon('spark')}<span>The team recommends <strong>${esc(recommended.label)}</strong>.</span></div>` : ''}${renderDecisionImpact(d)}<details id="custom-${esc(d.id)}" data-remember${expanded.has(`custom-${d.id}`) ? ' open' : ''}><summary>Give different direction ${icon('down')}</summary><form data-form="decision" data-id="${esc(d.id)}"><label for="${esc(draftId)}">Your direction</label><textarea id="${esc(draftId)}" data-draft="${esc(draftId)}" rows="3" required maxlength="${LIMITS.answerChars}" placeholder="What should the team do instead?">${value(draftId, '')}</textarea><button class="button button-primary button-small" type="submit"${disabled()}>Send direction ${icon('arrow')}</button></form></details></article>`;
+    const pending = d.options.find(o => o.id === pendingOptions.get(d.id));
+    return `<article class="decision-card" data-testid="decision-card" data-decision-id="${esc(d.id)}"><div class="card-eyebrow"><span class="department-tag dept-${esc(d.departmentId)}">${esc(departmentName(d.departmentId))}</span>${sampleBadge(d.source === 'sample')}</div><h3>${esc(d.title)}</h3><p class="decision-context">${esc(d.context)}</p><div class="decision-options">${d.options.map(o => `<button class="decision-option ${o.id === d.recommendationId ? 'recommended' : ''}" data-decision="${esc(d.id)}" data-option="${esc(o.id)}"${disabled()}><span class="option-circle">${o.id === d.recommendationId ? icon('check') : ''}</span><span><span class="option-label">${esc(o.label)}${o.id === d.recommendationId ? '<span class="recommended-label">Recommended</span>' : ''}</span><span class="option-description">${esc(o.description)}</span></span>${icon('arrow')}</button>`).join('')}</div>${recommended ? `<div class="recommendation-note">${icon('spark')}<span>The team recommends <strong>${esc(recommended.label)}</strong>.</span></div>` : ''}${renderDecisionImpact(d)}<details id="custom-${esc(d.id)}" data-remember${expanded.has(`custom-${d.id}`) ? ' open' : ''}><summary>Give different direction ${icon('down')}</summary><form data-form="decision" data-id="${esc(d.id)}">${pending ? `<p class="field-help">Your answer is recorded with your choice <strong>${esc(pending.label)}</strong>.</p>` : ''}<label for="${esc(draftId)}">Your direction</label><textarea id="${esc(draftId)}" data-draft="${esc(draftId)}" rows="3" required maxlength="${LIMITS.answerChars}" placeholder="${pending ? 'What must change before the team continues?' : 'What should the team do instead?'}">${value(draftId, '')}</textarea><button class="button button-primary button-small" type="submit"${disabled()}>Send direction ${icon('arrow')}</button></form></details></article>`;
   }).join('') : empty('Nothing is blocked on you', 'The team will bring you decisions when founder direction is needed.')}</div></section>`;
 }
 
@@ -567,7 +592,8 @@ function agentDialog(agent?: Agent): string {
   return `<div class="dialog-header"><div><div class="eyebrow">YOUR TEAM</div><h2 id="dialog-title">${agent ? 'Edit teammate' : 'Add a teammate'}</h2></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon('close')}</button></div><form class="dialog-body agent-form" data-form="agent" data-id="${esc(agent?.id ?? '')}" data-prefix="${esc(prefix)}"><label for="${esc(prefix)}-name">Teammate name</label><input id="${esc(prefix)}-name" data-draft="${esc(prefix)}-name" value="${value(`${prefix}-name`, agent?.name ?? '')}" placeholder="e.g. Growth lead" required maxlength="${LIMITS.agentNameChars}"/><label for="${esc(prefix)}-role">Role & responsibilities</label><textarea id="${esc(prefix)}-role" data-draft="${esc(prefix)}-role" rows="3" required maxlength="${LIMITS.agentRoleChars}" placeholder="Describe what this teammate owns.">${value(`${prefix}-role`, agent?.role ?? '')}</textarea>${!agent ? `<label for="${prefix}-department">Department</label><select id="${prefix}-department" data-draft="${prefix}-department">${state!.departments.map(d => `<option value="${esc(d.id)}" ${(drafts[`${prefix}-department`] ?? 'engineering') === d.id ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select>` : ''}<label for="${esc(prefix)}-provider">Native AI provider</label><select id="${esc(prefix)}-provider" data-draft="${esc(prefix)}-provider">${PROVIDER_IDS.map(p => `<option value="${p}" ${(drafts[`${prefix}-provider`] ?? agent?.provider ?? 'codex') === p ? 'selected' : ''}>${providerName(p)}</option>`).join('')}</select><p class="field-help">Changing the provider chooses which host CLI handles future eligible runs. It does not authenticate the provider.</p>${agent ? `<label class="toggle-row"><span><strong>Teammate enabled</strong><span>Allow this role to be assigned work.</span></span><input id="${esc(prefix)}-enabled" type="checkbox" data-draft="${esc(prefix)}-enabled" ${(drafts[`${prefix}-enabled`] ?? String(agent.enabled)) === 'true' ? 'checked' : ''}/><span class="toggle-track" aria-hidden="true"></span></label>` : ''}<div class="form-actions"><button class="button button-primary" type="submit"${disabled()}>${agent ? 'Save teammate' : 'Add teammate'} ${icon('check')}</button><button class="button button-secondary" type="button" data-action="close-modal">Cancel</button></div></form>`;
 }
 
-function modalMarkup(): string {
+// `inner` (the notice) goes inside the dialog: everything outside a modal dialog is inert and hidden by its backdrop.
+function modalMarkup(inner: string): string {
   if (!modal) return '';
   let body = '';
   if (modal.kind === 'task') {
@@ -582,7 +608,8 @@ function modalMarkup(): string {
   } else if (modal.kind === 'add-agent') body = agentDialog();
   else if (modal.kind === 'create-task') body = createTaskDialog();
   else body = `<div class="dialog-header"><div><div class="eyebrow">COMPANY DIRECTION</div><h2 id="dialog-title">Edit the mission</h2></div><button class="icon-button" data-action="close-modal" aria-label="Close dialog">${icon('close')}</button></div><form class="dialog-body" data-form="mission"><label for="modal-mission">Company mission</label><textarea id="modal-mission" data-draft="modal-mission" rows="5" required maxlength="${LIMITS.missionChars}">${value('modal-mission', state!.company.mission)}</textarea><p class="field-help">A new revision gives every department the latest direction. Existing task evidence stays attached.</p><div class="form-actions"><button class="button button-primary" type="submit"${disabled()}>Save mission ${icon('check')}</button><button class="button button-secondary" type="button" data-action="close-modal">Cancel</button></div></form>`;
-  return `<dialog class="workspace-dialog ${modal.kind === 'conversation' ? 'chat-drawer' : modal.kind === 'task' ? 'task-workbench' : ''}" aria-labelledby="dialog-title">${body}</dialog>`;
+  // Keyed by modal so a re-render keeps this dialog's scroll offset and never applies it to another dialog.
+  return `<dialog class="workspace-dialog ${modal.kind === 'conversation' ? 'chat-drawer' : modal.kind === 'task' ? 'task-workbench' : ''}" aria-labelledby="dialog-title" data-scroll="dialog-${modal.kind}${'id' in modal ? '-' + esc(modal.id) : ''}">${body}${inner}</dialog>`;
 }
 
 // An iframe reloads whenever it leaves the document, so an unchanged preview (same src) and its ancestors stay connected while everything around them is replaced.
@@ -625,7 +652,8 @@ function render(): void {
   // Detach before replacing the shell so the canvas, camera, and scene listeners survive updates.
   if (view === 'office') { reconcileOfficeSelection(); officeHost?.remove(); }
   else if (officeHost || officeController) disposeOffice();
-  const markup = `<div class="app-shell">${sidebar()}${navOpen ? '<button class="nav-overlay" aria-label="Close navigation" data-action="toggle-nav"></button>' : ''}<div class="main-shell">${topbar()}${replayBanner()}<main class="content ${view === 'office' ? 'office-content' : ''}" data-scroll="main">${view === 'office' ? officeView() : view === 'mission' ? missionView() : view === 'timeline' ? timelineView() : view === 'team' ? teamView() : view === 'settings' ? settingsView() : overview()}<footer class="workspace-footer"><span>${icon('layers')}Startup Workspace</span><span>${state.mode === 'demo' ? 'Sample data · no real agent activity' : 'Local project · evidence stays with the work'}</span></footer></main></div></div>${modalMarkup()}${notice ? `<div class="toast ${notice.error ? 'toast-error' : ''}" role="${notice.error ? 'alert' : 'status'}">${icon(notice.error ? 'alert' : 'check')}<span>${esc(notice.text)}</span><button class="icon-button" data-action="dismiss-notice" aria-label="Dismiss notification">${icon('close')}</button></div>` : ''}${busy ? '<div class="busy-indicator" role="status" aria-label="Saving workspace"></div>' : ''}`;
+  const toastMarkup = notice ? `<div class="toast ${notice.error ? 'toast-error' : ''}" role="${notice.error ? 'alert' : 'status'}">${icon(notice.error ? 'alert' : 'check')}<span>${esc(notice.text)}</span><button class="icon-button" data-action="dismiss-notice" aria-label="Dismiss notification">${icon('close')}</button></div>` : '';
+  const markup = `<div class="app-shell">${sidebar()}${navOpen ? '<button class="nav-overlay" aria-label="Close navigation" data-action="toggle-nav"></button>' : ''}<div class="main-shell">${topbar()}${replayBanner()}<main class="content ${view === 'office' ? 'office-content' : ''}" data-scroll="main">${view === 'office' ? officeView() : view === 'mission' ? missionView() : view === 'timeline' ? timelineView() : view === 'team' ? teamView() : view === 'settings' ? settingsView() : overview()}<footer class="workspace-footer"><span>${icon('layers')}Startup Workspace</span><span>${state.mode === 'demo' ? 'Sample data · no real agent activity' : 'Local project · evidence stays with the work'}</span></footer></main></div></div>${modalMarkup(toastMarkup) || toastMarkup}${busy ? '<div class="busy-indicator" role="status" aria-label="Saving workspace"></div>' : ''}`;
   const kept = swapAroundPreview(markup);
   if (!kept) app.innerHTML = markup;
   if (replaying()) {
@@ -709,10 +737,15 @@ app.addEventListener('click', event => {
   if (control.dataset.officeTask) { selectOfficeItem({ kind: 'task', id: control.dataset.officeTask }); return; }
   if (control.dataset.view) { view = control.dataset.view as View; navOpen = false; render(); if (view === 'timeline') void loadHistory(); return; }
   if (control.dataset.department) { department = control.dataset.department as DepartmentId; view = 'department'; navOpen = false; render(); return; }
-  if (control.dataset.mode) { void requestAction({ type: 'set_mode', mode: control.dataset.mode as 'demo' | 'live' }); return; }
+  if (control.dataset.mode) { void requestAction({ type: 'set_mode', mode: control.dataset.mode as 'demo' | 'live' }, workspaceDrafts); return; }
   if (control.dataset.openTask) { openModal({ kind: 'task', id: control.dataset.openTask }); return; }
   if (control.dataset.editAgent) { openModal({ kind: 'agent', id: control.dataset.editAgent }); return; }
-  if (control.dataset.decision && control.dataset.option) { void requestAction({ type: 'resolve_decision', decisionId: control.dataset.decision, optionId: control.dataset.option }); return; }
+  if (control.dataset.decision && control.dataset.option) {
+    const decisionId = control.dataset.decision, optionId = control.dataset.option;
+    if (optionNeedsAnswer(optionId)) { pendingOptions.set(decisionId, optionId); expanded.add(`custom-${decisionId}`); render(); document.getElementById(`direction-${decisionId}`)?.focus(); return; }
+    void requestAction({ type: 'resolve_decision', decisionId, optionId });
+    return;
+  }
   if (control.dataset.taskAction && control.dataset.taskId) { void requestAction({ type: 'task_action', taskId: control.dataset.taskId, action: control.dataset.taskAction as 'start' | 'pause' | 'resume' | 'dismiss' | 'accept' }); return; }
   if (control.dataset.copyArtifact) { const t = state?.tasks.find(t => t.id === control.dataset.copyArtifact); if (t) void navigator.clipboard.writeText(t.artifact).then(() => toast('Artifact copied.')).catch(() => toast('Clipboard unavailable. Select and copy the artifact text.', true)); return; }
   switch (control.dataset.action) {
@@ -729,7 +762,7 @@ app.addEventListener('click', event => {
     case 'return-live': returnToLive(); break;
     case 'toggle-pause': void requestAction({ type: 'set_config', config: { paused: !state!.config.paused } }); break;
     case 'sample-step': void requestAction({ type: 'run_demo_cycle' }); break;
-    case 'reset-demo': void requestAction({ type: 'reset_demo' }); break;
+    case 'reset-demo': void requestAction({ type: 'reset_demo' }, workspaceDrafts); break;
     case 'inspect-repo': void requestAction({ type: 'inspect_repo' }); break;
     case 'export-template': void exportTemplate(); break;
     case 'import-template': document.querySelector<HTMLInputElement>('#template-file')?.click(); break;
@@ -773,7 +806,7 @@ app.addEventListener('submit', event => {
     }
     // Sent untrimmed: a directory name can begin or end in whitespace.
     case 'repository': void requestAction({ type: 'connect_repo', path: form.querySelector<HTMLInputElement>('#repo-path')!.value }, ['repo-path']); break;
-    case 'decision': void requestAction({ type: 'resolve_decision', decisionId: form.dataset.id!, answer: inputValue('textarea') }, [`direction-${form.dataset.id}`]); break;
+    case 'decision': { const optionId = pendingOptions.get(form.dataset.id!); void requestAction({ type: 'resolve_decision', decisionId: form.dataset.id!, ...(optionId ? { optionId } : {}), answer: inputValue('textarea') }, [`direction-${form.dataset.id}`]); break; }
     case 'message': void requestAction({ type: 'send_message', text: inputValue('#founder-message') }, ['founder-message']); break;
     case 'runtime': void requestAction({ type: 'set_config', config: { autoInspect: form.querySelector<HTMLInputElement>('#auto-inspect')!.checked, allowProviderRuns: form.querySelector<HTMLInputElement>('#provider-runs')!.checked, cycleSeconds: Number(inputValue('#cycle-seconds')) } }, ['auto-inspect', 'provider-runs', 'cycle-seconds']); break;
     case 'agent': {
@@ -892,17 +925,28 @@ matchMedia('(max-width: 800px)').addEventListener('change', () => { navOpen = fa
 window.addEventListener('pagehide', disposeOffice);
 window.addEventListener('pageshow', event => { if (event.persisted && view === 'office') render(); });
 
-const stream = new EventSource('/api/events');
-// Every update re-renders; render() keeps an unchanged preview iframe live.
-stream.addEventListener('open', () => { connection = 'connected'; render(); });
-stream.addEventListener('error', () => { connection = 'reconnecting'; render(); });
-stream.addEventListener('state', event => {
-  try {
-    liveState = assertState(JSON.parse((event as MessageEvent<string>).data));
-    if (!checkpoint) state = liveState;
-    loadError = '';
-    if (checkpoint) return;
-    render();
-  } catch { toast('A workspace update could not be read. Refresh to reconnect.', true); }
-});
+let reconnectDelay = 1000;
+function connect(): void {
+  const stream = new EventSource('/api/events');
+  // Every update re-renders; render() keeps an unchanged preview iframe live.
+  stream.addEventListener('open', () => { reconnectDelay = 1000; connection = 'connected'; render(); });
+  stream.addEventListener('error', () => {
+    connection = 'reconnecting'; render();
+    // The browser retries only network errors. A non-200 reply (the dev proxy's 502 while the API starts or restarts) closes the
+    // stream for good, so a new one is opened after a backoff; the server sends full state on every new connection.
+    if (stream.readyState !== EventSource.CLOSED) return;
+    stream.close();
+    setTimeout(connect, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+  });
+  stream.addEventListener('state', event => {
+    try {
+      adoptLiveState(assertState(JSON.parse((event as MessageEvent<string>).data)));
+      loadError = '';
+      if (checkpoint) return;
+      render();
+    } catch { toast('A workspace update could not be read. Refresh to reconnect.', true); }
+  });
+}
+connect();
 void load();
