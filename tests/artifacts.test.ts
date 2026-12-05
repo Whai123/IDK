@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ArtifactError, listTaskFiles, readTaskFile } from '../server/artifacts.ts';
 import { ActionError } from '../server/engine.ts';
 import type { WorkspaceEngine } from '../server/engine.ts';
 import { createWorkspaceServer, PREVIEW_CSP } from '../server/index.ts';
-import { runCommand } from '../server/providers.ts';
+import { registeredGitDir, runCommand } from '../server/providers.ts';
 import { createState } from '../server/seed.ts';
 import type { HistoryCheckpoint, Task } from '../src/lib/types.ts';
 import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
@@ -161,6 +161,26 @@ test('the registration check still confirms a task worktree when the porcelain l
     app.task.workspacePath = forged;
     await assert.rejects(listTaskFiles(app.state, app.task.id), status(403));
   } finally { app.task.workspacePath = app.workspace; await app.close(); }
+});
+
+test('task files refuse a recorded worktree path that now leads through a symlink, and a registration other than the one the task recorded', async () => {
+  const app = await fixture(), common = await realpath(join(app.repo, '.git'));
+  try {
+    await writeFile(join(app.workspace, 'README.md'), '# Changed readme\n');
+    app.task.workspaceGitDir = (await registeredGitDir(common, await realpath(app.workspace)))!;
+    assert.deepEqual((await listTaskFiles(app.state, app.task.id)).files.map(file => file.path), ['README.md'], 'the registration the task recorded opens its files');
+    const sibling = join(app.directory, 'sibling'); await app.git(['worktree', 'add', '--detach', sibling, 'HEAD']);
+    app.task.workspaceGitDir = (await registeredGitDir(common, await realpath(sibling)))!;
+    await assert.rejects(listTaskFiles(app.state, app.task.id), status(403));
+    delete app.task.workspaceGitDir;
+    // The founder's own linked worktree; the task's worktree moved away, its registration pruned, and a symlink to the founder's planted at its path.
+    const founder = join(app.directory, 'app-feature'), planted = join(app.directory, 'planted');
+    await app.git(['worktree', 'add', '-q', '-b', 'feature', founder]); await writeFile(join(founder, 'precious.md'), 'Uncommitted founder work.\n');
+    await app.git(['worktree', 'add', '--detach', planted, 'HEAD']); await rename(planted, `${planted}-moved`); await app.git(['worktree', 'prune']); await symlink(founder, planted);
+    app.task.workspacePath = planted;
+    await assert.rejects(listTaskFiles(app.state, app.task.id), status(403));
+    await assert.rejects(readTaskFile(app.state, app.task.id, 'precious.md'), status(403));
+  } finally { app.task.workspacePath = app.workspace; delete app.task.workspaceGitDir; await app.close(); }
 });
 
 // Both fixtures are discarded by deleting their directory: Git refuses to remove a worktree whose .git was rewritten or that holds a submodule gitdir.

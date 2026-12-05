@@ -49,6 +49,8 @@ export interface Task {
   evidence: Evidence[];
   artifact: string;
   workspacePath?: string;
+  /** The gitdir Git registered for workspacePath (`<common>/worktrees/<id>`), recorded with it when a provider run created or adopted it. Inherited runs, task files and removal require that same registration. Absent on older saves and on worktrees recorded without a confirmed registration. */
+  workspaceGitDir?: string;
   /** Founder's choice from a "Choose a coherent worktree handoff" decision: the prerequisite worktree to continue in. */
   handoffWorkspacePath?: string;
   /** Set by the founder's task_action pause: answering a linked decision leaves the task paused until the founder resumes it. Cleared on resume and dismiss; absent on engine pauses and older saved tasks. */

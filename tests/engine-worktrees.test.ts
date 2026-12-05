@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { ActionError, validateAction } from '../server/engine.ts';
+import { dirname, join } from 'node:path';
+import { ActionError, validateAction, WorkspaceEngine } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { ArtifactError } from '../server/artifacts.ts';
 import { runCommand, runProviderTask } from '../server/providers.ts';
@@ -193,9 +193,11 @@ test('removal is refused in demo, for queued or running tasks, while a provider 
 });
 
 test('another task that records the same worktree through a symlinked path also blocks removal', async (t) => {
+  // A symlinked tmpdir() (/var on macOS): the directory that holds the mkdtemp directory has two spellings.
   const directory = await mkdtemp(join(tmpdir(), 'startup-engine-alias-')); t.after(() => rm(directory, { recursive: true, force: true }));
-  const real = join(directory, 'workspace'), alias = join(directory, 'alias'); await mkdir(real); await symlink(real, alias);
-  const { engine, removals } = await fixture(t, { tasks: [task('engineering', { status: 'failed', workspacePath: alias }), task('qa', { status: 'review', workspacePath: real, handoffWorkspacePath: alias })] });
+  const holder = join(directory, 'tmp'), alias = join(directory, 'tmp-alias'); await symlink(holder, alias);
+  const real = join(holder, 'startup-team-task-AbC123', 'workspace'), aliased = join(alias, 'startup-team-task-AbC123', 'workspace'); await mkdir(real, { recursive: true });
+  const { engine, removals } = await fixture(t, { tasks: [task('engineering', { status: 'failed', workspacePath: aliased }), task('qa', { status: 'review', workspacePath: real, handoffWorkspacePath: aliased })] });
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'engineering' }), refused(409, /“qa”/));
   await assert.rejects(engine.dispatch({ type: 'remove_worktree', taskId: 'qa' }), refused(409, /“engineering”/));
   assert.equal(removals.length, 0);
@@ -203,6 +205,77 @@ test('another task that records the same worktree through a symlinked path also 
   const state = engine.getState(), canonical = await realpath(real);
   assert.deepEqual(state.tasks.map((item) => [item.workspacePath, item.handoffWorkspacePath]), [[canonical, undefined], [canonical, canonical]]);
   for (const item of state.tasks) assert.match(worktreeRemovalBlocker(state, item) ?? '', /Other tasks still use this worktree/);
+});
+
+test('opening the workspace never follows a symlink planted at a recorded worktree or its mkdtemp directory, also for an interrupted job', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'startup-engine-planted-')); t.after(() => rm(directory, { recursive: true, force: true }));
+  const holder = join(directory, 'tmp'), alias = join(directory, 'tmp-alias'), founder = join(directory, 'founder-feature'), elsewhere = join(directory, 'elsewhere');
+  await mkdir(join(holder, 'startup-team-task-AbC123'), { recursive: true }); await mkdir(join(holder, 'startup-team-task-GhI789', 'workspace'), { recursive: true });
+  await mkdir(founder); await mkdir(join(elsewhere, 'workspace'), { recursive: true }); await symlink(holder, alias);
+  // An agent that can write tmpdir() replaced its worktree, or the mkdtemp directory holding it, with a symlink to another directory.
+  const leaf = join(holder, 'startup-team-task-AbC123', 'workspace'), parent = join(holder, 'startup-team-task-DeF456', 'workspace');
+  await symlink(founder, leaf); await symlink(elsewhere, dirname(parent));
+  const { engine } = await fixture(t, {
+    tasks: [task('leaf', { status: 'review', workspacePath: leaf, handoffWorkspacePath: leaf }), task('interrupted', { status: 'running', workspacePath: parent }), task('aliased', { status: 'review', workspacePath: join(alias, 'startup-team-task-GhI789', 'workspace') })],
+    jobWorkspaces: { interrupted: parent },
+  });
+  const state = engine.getState(), canonical = await realpath(holder), byId = (id: string) => state.tasks.find((item) => item.id === id)!;
+  assert.deepEqual([byId('leaf').workspacePath, byId('leaf').handoffWorkspacePath], [join(canonical, 'startup-team-task-AbC123', 'workspace'), join(canonical, 'startup-team-task-AbC123', 'workspace')], 'the task is not rebound to the symlink’s target');
+  assert.equal(byId('interrupted').workspacePath, join(canonical, 'startup-team-task-DeF456', 'workspace'), 'recovery keeps the recorded worktree, not the target of a symlinked mkdtemp directory');
+  const evidence = byId('interrupted').evidence.find((item) => item.label === 'Interrupted provider job')!;
+  assert.ok(evidence.detail.includes(join(canonical, 'startup-team-task-DeF456', 'workspace'))); assert.ok(!evidence.detail.includes(elsewhere));
+  assert.equal(byId('aliased').workspacePath, join(canonical, 'startup-team-task-GhI789', 'workspace'), 'a symlinked tmpdir() is still resolved');
+});
+
+test('with the real provider runner, a symlink present at restart and removed later never makes a handoff run in another worktree', async (t) => {
+  const { engine, store, adapters, repo } = await fixture(t, { tasks: [task('build', { status: 'review', departmentId: 'engineering', agentId: 'agent-engineer' }), task('verify', { departmentId: 'engineering', agentId: 'agent-qa', dependsOn: ['build'], handoff: 'delivery' })] });
+  const vcs = async (args: string[]) => { const result = await runCommand('git', args, { cwd: repo, timeoutMs: 5000 }); assert.equal(result.exitCode, 0, result.stderr); };
+  await vcs(['init', '-q']); await writeFile(join(repo, 'README.md'), '# Fixture\n'); await vcs(['add', 'README.md']);
+  await vcs(['-c', 'user.name=Worktree Fixture', '-c', 'user.email=worktree@example.test', 'commit', '-qm', 'Fixture']);
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'startup-team-task-'))), worktree = join(base, 'workspace'); t.after(() => rm(base, { recursive: true, force: true }));
+  const founder = join(dirname(repo), 'founder-feature'); await vcs(['worktree', 'add', '-q', '-b', 'feature', founder]); await writeFile(join(founder, 'precious.txt'), 'Uncommitted founder work.\n');
+  await vcs(['worktree', 'add', '--detach', worktree, 'HEAD']);
+  await engine.close();
+  const saved = await store.load(); saved.live.tasks[0].workspacePath = worktree; await store.save(saved);
+  // The task's worktree is swapped for a symlink to the founder's worktree while the server is down.
+  await rename(worktree, `${worktree}-moved`); await symlink(founder, worktree);
+  const launched: string[] = [];
+  const restarted = await WorkspaceEngine.open(store, { ...adapters, runProviderTask: (input) => runProviderTask({ ...input, commandRunner: stubProviders(() => true, async (_command, _args, options) => { launched.push(options!.cwd!); await writeFile(join(options!.cwd!, 'qa.txt'), 'QA notes\n'); return { exitCode: 0, stdout: '', stderr: '' }; }) }) }, { scheduler: false });
+  t.after(() => restarted.close());
+  assert.equal(restarted.getState().tasks[0].workspacePath, worktree, 'the restart keeps the recorded worktree');
+  await rm(worktree);
+  await restarted.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await restarted.dispatch({ type: 'task_action', taskId: 'verify', action: 'start' });
+  await waitFor(() => restarted.getState().tasks[1].status === 'failed' && restarted.getState().runtime.activeTaskId === null);
+  assert.deepEqual(launched, [], 'no provider CLI started'); assert.equal(await access(join(founder, 'qa.txt')).then(() => true, () => false), false);
+  assert.match(restarted.getState().tasks[1].artifact, /inherited task worktree does not exist/);
+  assert.equal(await access(join(founder, 'precious.txt')).then(() => true, () => false), true);
+});
+
+test('a provider run’s worktree registration is recorded with its worktree and required by inherited runs and removal', async (t) => {
+  const registration = '/repo/.git/worktrees/workspace';
+  const { engine, calls, removals } = await fixture(t, {
+    tasks: [task('build'), task('verify', { dependsOn: ['build'] }), task('legacy', { status: 'failed', workspacePath: '/retained/legacy' })],
+    run: async (input) => {
+      if (input.upstreamWorkspacePath) return { exitCode: 0, stdout: 'Verified.', stderr: '', workspacePath: input.upstreamWorkspacePath, workspaceGitDir: input.upstreamGitDir, worktreeChanged: false };
+      await input.onWorkspace?.('/retained/build', registration);
+      assert.equal(engine.getState().tasks[0].workspaceGitDir, registration, 'the registration is recorded with the worktree before the CLI runs');
+      return { exitCode: 0, stdout: 'Built.', stderr: '', workspacePath: '/retained/build', workspaceGitDir: registration };
+    },
+  });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'build', action: 'start' });
+  await waitFor(() => engine.getState().tasks[0].status === 'review' && engine.getState().runtime.activeTaskId === null);
+  assert.equal(engine.getState().tasks[0].workspaceGitDir, registration);
+  await engine.dispatch({ type: 'task_action', taskId: 'build', action: 'accept' }); await engine.dispatch({ type: 'task_action', taskId: 'verify', action: 'start' });
+  await waitFor(() => engine.getState().tasks[1].status === 'review' && engine.getState().runtime.activeTaskId === null);
+  assert.equal(calls[1].upstreamWorkspacePath, '/retained/build'); assert.equal(calls[1].upstreamGitDir, registration, 'an inherited run requires the registration its source recorded');
+  assert.equal(engine.getState().tasks[1].workspaceGitDir, registration);
+  await engine.dispatch({ type: 'task_action', taskId: 'verify', action: 'accept' });
+  await engine.dispatch({ type: 'remove_worktree', taskId: 'verify' });
+  assert.deepEqual(removals[0], { repoPath: engine.getState().company.repoPath, workspacePath: '/retained/build', workspaceGitDir: registration });
+  assert.deepEqual(engine.getState().tasks.slice(0, 2).map((item) => [item.workspacePath, item.workspaceGitDir]), [[undefined, undefined], [undefined, undefined]], 'removal clears the registration with the path');
+  // A record saved without a registration still works through the existing checks.
+  await engine.dispatch({ type: 'remove_worktree', taskId: 'legacy' });
+  assert.deepEqual(removals[1], { repoPath: engine.getState().company.repoPath, workspacePath: '/retained/legacy' });
 });
 
 test('a failed save after Git removed the worktree keeps the cleared record in memory and reports it', async (t) => {

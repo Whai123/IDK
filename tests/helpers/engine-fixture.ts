@@ -17,10 +17,11 @@ export async function waitFor(check: () => boolean): Promise<void> {
   const deadline = Date.now() + 2000;
   while (!check()) { if (Date.now() >= deadline) throw new Error('Timed out waiting for the engine.'); await new Promise<void>((resolve) => setImmediate(resolve)); }
 }
-export async function fixture(t: TestContext, options: { tasks?: Task[]; run?: EngineAdapters['runProviderTask']; remove?: EngineAdapters['removeWorktree']; findings?: Awaited<ReturnType<EngineAdapters['inspectRepository']>>['findings']; now?: () => Date } = {}) {
+export async function fixture(t: TestContext, options: { tasks?: Task[]; jobWorkspaces?: Record<string, string>; run?: EngineAdapters['runProviderTask']; remove?: EngineAdapters['removeWorktree']; findings?: Awaited<ReturnType<EngineAdapters['inspectRepository']>>['findings']; now?: () => Date } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'startup-engine-')); const repo = join(directory, 'repo'); await mkdir(repo);
   const store = new WorkspaceStore(join(directory, 'state')); const saved = freshWorkspace();
   saved.activeMode = 'live'; saved.live.company.repoPath = repo; saved.live.company.mission = 'Make one useful developer product.'; saved.live.tasks = options.tasks ?? [];
+  if (options.jobWorkspaces) saved.jobWorkspaces = options.jobWorkspaces;
   await store.save(saved);
   let inspections = 0; const calls: Parameters<EngineAdapters['runProviderTask']>[0][] = []; const removals: Parameters<EngineAdapters['removeWorktree']>[0][] = [];
   const adapters: EngineAdapters = {

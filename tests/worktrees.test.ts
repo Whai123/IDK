@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, copyFile, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { ArtifactError } from '../server/artifacts.ts';
-import { runCommand } from '../server/providers.ts';
+import { registeredGitDir, runCommand } from '../server/providers.ts';
 import type { CommandRunner } from '../server/providers.ts';
 import { createState } from '../server/seed.ts';
 import { removeTaskWorktree } from '../server/worktrees.ts';
@@ -93,6 +93,64 @@ test('removal validates the worktree like file inspection and never removes the 
     await refuse(workspace, 409, failingRemove);
     await refuse(workspace, 503, async () => { throw new Error('Fixture spawn failure'); });
     assert.equal(await exists(join(workspace, 'README.md')), true, 'a failed removal reports an error and keeps the worktree');
+  } finally { await app.close(); }
+});
+
+test('removal refuses a recorded path that now leads through a symlink to another registered worktree, and deletes nothing', async () => {
+  const app = await fixture(), moved: string[] = [];
+  try {
+    // The founder's own linked worktrees of the same repository, outside tmpdir(), with uncommitted work.
+    const founder = join(app.directory, 'app-feature'), nested = join(app.directory, 'nested', 'workspace');
+    await app.git(['worktree', 'add', '-q', '-b', 'feature', founder]); await app.git(['worktree', 'add', '-q', '--detach', nested, 'HEAD']);
+    for (const path of [founder, nested]) await writeFile(join(path, 'precious.txt'), 'Uncommitted founder work.\n');
+    const swap = async (path: string, target: string) => { await rename(path, `${path}-moved`); moved.push(`${path}-moved`); await symlink(target, path); };
+    // A symlink at the recorded path while the task's own registration remains, so two registrations resolve to the target.
+    const live = await app.taskWorktree(); await swap(live, founder);
+    await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath: live }, app.recording), status(403));
+    // The task's registration pruned before the symlink is planted (any other removal prunes), so only the founder's registration resolves to it.
+    const pruned = await app.taskWorktree(); await rename(pruned, `${pruned}-moved`); moved.push(`${pruned}-moved`); await app.git(['worktree', 'prune']); await symlink(founder, pruned);
+    await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath: pruned }, app.recording), status(403));
+    // A symlink at the mkdtemp directory that holds the worktree.
+    const holder = dirname(await app.taskWorktree()); await swap(holder, dirname(nested));
+    await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath: join(holder, 'workspace') }, app.recording), status(403));
+    assert.equal(app.calls.some(call => call.args.includes('remove') || call.args.includes('prune')), false, 'git removes and prunes nothing');
+    for (const path of [founder, nested]) assert.equal(await exists(join(path, 'precious.txt')), true, `${path} keeps its uncommitted work`);
+    const listed = await app.listed();
+    for (const path of [founder, nested]) assert.ok(listed.includes(await realpath(path)), `${path} stays registered`);
+  } finally { for (const path of moved) await rm(path, { recursive: true, force: true }); await app.close(); }
+});
+
+test('removal checks the recorded path again just before Git runs, so a symlink planted during the checks removes nothing', async () => {
+  const app = await fixture();
+  try {
+    const founder = join(app.directory, 'app-feature'); await app.git(['worktree', 'add', '-q', '-b', 'feature', founder]); await writeFile(join(founder, 'precious.txt'), 'Uncommitted founder work.\n');
+    const workspace = await app.taskWorktree();
+    // The swap happens while Git lists the registrations, the last check that runs Git.
+    const swapping: CommandRunner = async (command, args, options) => {
+      if (args.includes('list')) { await rename(workspace, `${workspace}-moved`); await symlink(founder, workspace); }
+      return app.recording(command, args, options);
+    };
+    await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath: workspace }, swapping), status(403));
+    assert.equal(app.calls.some(call => call.args.includes('remove') || call.args.includes('prune')), false);
+    assert.equal(await exists(join(founder, 'precious.txt')), true);
+    await rm(workspace); await rename(`${workspace}-moved`, workspace);
+  } finally { await app.close(); }
+});
+
+test('removal requires the registration the task recorded, and still accepts a path spelled through a symlinked tmpdir()', async () => {
+  const app = await fixture();
+  try {
+    const workspace = await app.taskWorktree(), sibling = await app.taskWorktree();
+    const common = await realpath(join(app.repo, '.git')), gitDir = await registeredGitDir(common, await realpath(workspace)), other = await registeredGitDir(common, await realpath(sibling));
+    assert.ok(gitDir && other && gitDir !== other);
+    await assert.rejects(removeTaskWorktree({ repoPath: app.repo, workspacePath: workspace, workspaceGitDir: other }, app.recording), status(403));
+    assert.equal(app.calls.some(call => call.args.includes('remove')), false, 'a different registration removes nothing');
+    assert.equal(await exists(join(workspace, 'README.md')), true);
+    // tmpdir() may itself be a symlink (/var on macOS), and older saves can hold that spelling: only the directory holding the mkdtemp directory is resolved.
+    const alias = join(app.directory, 'tmp-alias'); await symlink(dirname(dirname(await realpath(workspace))), alias);
+    const canonical = await realpath(workspace), spelled = join(alias, basename(dirname(workspace)), 'workspace');
+    assert.deepEqual(await removeTaskWorktree({ repoPath: app.repo, workspacePath: spelled, workspaceGitDir: gitDir }, app.recording), { workspacePath: canonical, removedDirectory: dirname(canonical), pruned: true, missing: false });
+    assert.deepEqual(await app.listed(), [await realpath(app.repo), await realpath(sibling)]);
   } finally { await app.close(); }
 });
 

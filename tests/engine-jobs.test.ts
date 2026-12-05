@@ -271,10 +271,10 @@ test('opening the workspace removes the temporary files interrupted saves left, 
 
 // An unclean stop (SIGKILL, a crash, or a closed terminal while SIGHUP was unhandled) ends the server while a provider job runs: nothing after the
 // job's last save reaches workspace.json. These tests abandon the first engine mid-job, as such a stop does, and open another on its state directory.
-function interruptedRun(workspace: (input: Parameters<EngineAdapters['runProviderTask']>[0]) => string) {
+function interruptedRun(workspace: (input: Parameters<EngineAdapters['runProviderTask']>[0]) => string, gitDir?: string) {
   let adopted!: () => void; const recorded = new Promise<void>((resolve) => { adopted = resolve; });
   const run: EngineAdapters['runProviderTask'] = async (input) => {
-    await input.onWorkspace?.(workspace(input)); adopted();
+    await input.onWorkspace?.(workspace(input), gitDir); adopted();
     // The native CLI is still running when the server dies, so this job never reports a result to the abandoned engine.
     return new Promise((resolve) => input.signal.addEventListener('abort', () => resolve({ exitCode: null, stdout: '', stderr: '', interrupted: true, workspacePath: workspace(input), worktreeChanged: true }), { once: true }));
   };
@@ -304,6 +304,23 @@ test('an unclean stop mid-job keeps the fresh worktree the job ran in: recovery 
     await restarted.dispatch({ type: 'task_action', taskId: 'interrupted', action: 'resume' });
     await waitFor(() => restarted.getState().tasks[0].status === 'review');
     assert.equal(resumed.length, 1); assert.equal(resumed[0].upstreamWorkspacePath, retained, 'resume continues in that worktree instead of creating another');
+  } finally { await restarted.close(); }
+});
+
+test('the registration a job saves with its worktree survives an unclean stop, and resume requires it', async (t) => {
+  const retained = '/retained/interrupted', registration = '/repo/.git/worktrees/workspace';
+  const { run, recorded } = interruptedRun(() => retained, registration);
+  const { engine, store, adapters } = await fixture(t, { tasks: [task('interrupted')], run });
+  await engine.dispatch({ type: 'set_config', config: { allowProviderRuns: true } }); await engine.dispatch({ type: 'task_action', taskId: 'interrupted', action: 'start' });
+  await recorded;
+  assert.equal((await store.load()).live.tasks[0].workspaceGitDir, registration, 'the registration is saved with the worktree before the CLI runs');
+  const resumed: Parameters<EngineAdapters['runProviderTask']>[0][] = [];
+  const restarted = await WorkspaceEngine.open(store, { ...adapters, runProviderTask: async (input) => { resumed.push(input); return { exitCode: 0, stdout: 'Finished.', stderr: '', workspacePath: input.upstreamWorkspacePath, workspaceGitDir: input.upstreamGitDir, worktreeChanged: true }; } }, { scheduler: false });
+  try {
+    assert.deepEqual([restarted.getState().tasks[0].workspacePath, restarted.getState().tasks[0].workspaceGitDir], [retained, registration]);
+    await restarted.dispatch({ type: 'task_action', taskId: 'interrupted', action: 'resume' });
+    await waitFor(() => restarted.getState().tasks[0].status === 'review');
+    assert.equal(resumed[0].upstreamWorkspacePath, retained); assert.equal(resumed[0].upstreamGitDir, registration);
   } finally { await restarted.close(); }
 });
 

@@ -9,17 +9,17 @@ import { LIMITS } from '../src/lib/limits.ts';
 import { PROVIDER_IDS } from '../src/lib/provider-labels.ts';
 import { HANDOFF_WORKTREE, sharedWorktreeTasks, worktreeRemovalBlocker } from '../src/lib/worktrees.ts';
 import { fenceToReopen } from '../src/lib/code-fences.ts';
-import { settleProviderKills } from './providers.ts';
+import { canonicalWorktreePath, settleProviderKills } from './providers.ts';
 
 type Finding = { key: string; title: string; description: string; departmentId: DepartmentId; priority: Task['priority']; requiresDirection?: boolean; evidence: { label: string; detail: string; kind: Evidence['kind'] }[]; artifact?: string };
 type Inspection = { repoPath?: string; summary: string; findings: Finding[] };
-type ProviderResult = { exitCode: number | null; stdout: string; stderr: string; workspacePath?: string; interrupted?: boolean; timedOut?: boolean; truncated?: boolean; worktreeChanged?: boolean; upstreamMissing?: boolean; evidence?: Evidence[]; error?: string; directionRequest?: { question: string; options?: { id: string; label: string; description: string }[]; recommendationId?: string }; blockedReason?: string };
+type ProviderResult = { exitCode: number | null; stdout: string; stderr: string; workspacePath?: string; workspaceGitDir?: string; interrupted?: boolean; timedOut?: boolean; truncated?: boolean; worktreeChanged?: boolean; upstreamMissing?: boolean; evidence?: Evidence[]; error?: string; directionRequest?: { question: string; options?: { id: string; label: string; description: string }[]; recommendationId?: string }; blockedReason?: string };
 export interface EngineAdapters {
   inspectRepository(path: string): Promise<Inspection>;
   checkProviders(): Promise<ProviderStatus[]>;
-  runProviderTask(input: { provider: Agent['provider']; repoPath: string; upstreamWorkspacePath?: string; decisions?: Pick<Decision, 'id' | 'title' | 'answer' | 'departmentId' | 'taskIds' | 'answeredAt'>[]; task: Pick<Task, 'id' | 'title' | 'description'>; agent: Pick<Agent, 'name' | 'role' | 'departmentId'>; mission: string; messages: Message[]; signal: AbortSignal; onWorkspace?: (workspacePath: string) => Promise<void> }): Promise<ProviderResult>;
-  /** Removes one validated, registered task worktree (and nothing else), or only prunes when its directory is already missing (`missing`); called only for the founder's remove_worktree action. */
-  removeWorktree(input: { repoPath: string; workspacePath: string }): Promise<{ workspacePath: string; removedDirectory: string | null; pruned: boolean; missing?: boolean }>;
+  runProviderTask(input: { provider: Agent['provider']; repoPath: string; upstreamWorkspacePath?: string; upstreamGitDir?: string; decisions?: Pick<Decision, 'id' | 'title' | 'answer' | 'departmentId' | 'taskIds' | 'answeredAt'>[]; task: Pick<Task, 'id' | 'title' | 'description'>; agent: Pick<Agent, 'name' | 'role' | 'departmentId'>; mission: string; messages: Message[]; signal: AbortSignal; onWorkspace?: (workspacePath: string, gitDir?: string) => Promise<void> }): Promise<ProviderResult>;
+  /** Removes one validated, registered task worktree (and nothing else), or only prunes when its directory is already missing (`missing`); called only for the founder's remove_worktree action. `workspaceGitDir` is the registration the task recorded, when it has one. */
+  removeWorktree(input: { repoPath: string; workspacePath: string; workspaceGitDir?: string }): Promise<{ workspacePath: string; removedDirectory: string | null; pruned: boolean; missing?: boolean }>;
 }
 export class ActionError extends Error { constructor(message: string, readonly status = 400) { super(message); } }
 
@@ -147,8 +147,9 @@ export class WorkspaceEngine {
     }
     const live = engine.data.live;
     // Providers record canonical worktree paths. Older saves can hold another spelling of the same worktree (a symlinked tmpdir(), such as /var
-    // on macOS), and the UI compares recorded paths as strings, so existing paths are canonicalized here. A missing path is kept as recorded.
-    for (const task of live.tasks) for (const key of ['workspacePath', 'handoffWorkspacePath'] as const) { const path = task[key]; if (path) task[key] = await realpath(path).catch(() => path); }
+    // on macOS), and the UI compares recorded paths as strings, so existing paths are canonicalized here. Only the directory holding the mkdtemp
+    // directory is resolved: a symlink an agent planted at the worktree or its mkdtemp directory must not rebind the task to another worktree.
+    for (const task of live.tasks) for (const key of ['workspacePath', 'handoffWorkspacePath'] as const) { const path = task[key]; if (path) task[key] = await canonicalWorktreePath(path); }
     const running = live.tasks.filter((task) => task.status === 'running');
     for (const task of running) { task.status = 'paused'; task.updatedAt = engine.time(); engine.data.pausedFrom[task.id] = 'queued'; }
     // A job records the worktree it adopts before its CLI starts and its result clears the record, so one left here belongs to a job the server stopped
@@ -157,7 +158,9 @@ export class WorkspaceEngine {
     const interrupted: Task[] = [];
     for (const [id, recorded] of Object.entries(engine.data.jobWorkspaces ?? {})) {
       const task = live.tasks.find((item) => item.id === id); if (!task) continue;
-      const path = await realpath(recorded).catch(() => recorded), at = engine.time();
+      const path = await canonicalWorktreePath(recorded), at = engine.time();
+      // onWorkspace saved the task's registration with this worktree; one recorded for another worktree does not cover it.
+      if (task.workspacePath !== path) delete task.workspaceGitDir;
       task.workspacePath = path; task.updatedAt = at; interrupted.push(task);
       task.evidence.push({ id: randomUUID(), label: 'Interrupted provider job', detail: `The server stopped while a provider job ran in this worktree, before the job's result was recorded: ${path}\nChanges the job made there have not been reviewed, and no exit code, diff or final report was captured. After an unclean stop its native CLI may still be running there; make sure it has stopped, then review the worktree before resuming. Resuming continues in this worktree.`, kind: 'command', source: 'observed', recordedAt: at });
       for (const shared of live.tasks.filter((item) => item.id !== task.id && item.status === 'done' && item.workspacePath === path)) {
@@ -428,25 +431,26 @@ export class WorkspaceEngine {
           case 'remove_worktree': {
             // Explicit founder request only: a task's worktree is the only copy of its delivered work, and accepting never merges it.
             const task = state.tasks.find((item) => item.id === action.taskId); if (!task) throw new ActionError('Unknown task.', 404);
-            // Tasks can record one worktree under different spellings (a provider stores its canonical path), so references are compared canonically.
-            const path = task.workspacePath, canonical = (value: string) => realpath(value).catch(() => value), aliases = new Set(path ? [path] : []);
+            // Tasks can record one worktree under different spellings (a provider stores its canonical path), so references are compared canonically,
+            // as open() canonicalizes them: never through a symlink an agent planted at a worktree or its mkdtemp directory.
+            const path = task.workspacePath, canonical = canonicalWorktreePath, aliases = new Set(path ? [path] : []);
             if (path) { const target = await canonical(path); for (const item of state.tasks) for (const value of [item.workspacePath, item.handoffWorkspacePath]) if (value && await canonical(value) === target) aliases.add(value); }
             const blocker = worktreeRemovalBlocker(state, task, (value) => aliases.has(value)); if (blocker) throw new ActionError(blocker, 409);
             if (this.job) throw new ActionError('A provider job is running. Wait for it to finish, or pause it, before removing a worktree.', 409);
             if (!state.company.repoPath) throw new ActionError('Connect the repository before removing a task worktree.', 409);
             // findingTaskIds is not in WorkspaceState, so the UI cannot mirror this check; refuse before any Git work, as start and resume do.
             if (!this.taskMatchesRepo(state, task)) throw new ActionError('Reconnect this task’s repository before removing its worktree.', 409);
-            const removal = await this.adapters.removeWorktree({ repoPath: state.company.repoPath, workspacePath: path! });
+            const removal = await this.adapters.removeWorktree({ repoPath: state.company.repoPath, workspacePath: path!, ...(task.workspaceGitDir ? { workspaceGitDir: task.workspaceGitDir } : {}) });
             irreversible = 'The worktree removal';
             const pruned = removal.pruned ? 'git worktree prune then cleared stale worktree registrations.' : 'git worktree prune did not complete; stale registrations may remain.';
-            delete task.workspacePath; if (task.handoffWorkspacePath && aliases.has(task.handoffWorkspacePath)) delete task.handoffWorkspacePath;
+            delete task.workspacePath; delete task.workspaceGitDir; if (task.handoffWorkspacePath && aliases.has(task.handoffWorkspacePath)) delete task.handoffWorkspacePath;
             task.evidence.push(removal.missing
               ? { id: randomUUID(), label: 'Retained worktree already missing', detail: `The founder cleared this task's record of its retained worktree, which was already missing: ${removal.workspacePath}\nNothing was deleted. ${pruned}\nChanges that existed only in this worktree are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() }
               : { id: randomUUID(), label: 'Retained worktree removed', detail: `The founder removed this task's retained worktree with git worktree remove --force: ${removal.workspacePath}\n${removal.removedDirectory ? `Its empty temporary directory was removed: ${removal.removedDirectory}` : 'No enclosing directory was removed.'}\n${pruned}\nChanges that existed only in this worktree, including untracked files, are no longer available. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() });
             task.updatedAt = this.time();
             // Any other task that records this worktree is done or dismissed (others block removal). Clear those records too, so none points at the deleted directory.
             for (const item of sharedWorktreeTasks(state, task, (value) => aliases.has(value))) {
-              if (item.workspacePath && aliases.has(item.workspacePath)) delete item.workspacePath;
+              if (item.workspacePath && aliases.has(item.workspacePath)) { delete item.workspacePath; delete item.workspaceGitDir; }
               if (item.handoffWorkspacePath && aliases.has(item.handoffWorkspacePath)) delete item.handoffWorkspacePath;
               item.evidence.push(removal.missing
                 ? { id: randomUUID(), label: 'Retained worktree already missing', detail: `The founder cleared the record of this shared retained worktree, which was already missing, through “${task.title}”: ${removal.workspacePath}\nNothing was deleted; this task's record of it was cleared. Recorded reports and evidence are kept.`, kind: 'command', source: 'observed', recordedAt: this.time() }
@@ -537,12 +541,18 @@ export class WorkspaceEngine {
     let input: Parameters<EngineAdapters['runProviderTask']>[0] | null = null;
     let continuesOwnWorktree = false;
     // The worktree this job adopted before its CLI started (see onWorkspace below) and the task's record it replaced.
-    let adopted: { path: string; previous: string | undefined } | undefined;
+    type WorktreeRecord = { path: string | undefined; gitDir: string | undefined };
+    let adopted: { path: string; previous: WorktreeRecord } | undefined;
+    // Records a worktree with the registration the run confirmed for it, or with none: a registration recorded for an earlier worktree never carries over.
+    const recordWorktree = (task: Task, path: string | undefined, gitDir: string | undefined) => {
+      if (path) task.workspacePath = path; else delete task.workspacePath;
+      if (path && gitDir) task.workspaceGitDir = gitDir; else delete task.workspaceGitDir;
+    };
     // Saves the worktree under the lock before the CLI starts, so an unclean stop while it runs cannot lose it: open() recovers the task with it.
-    const onWorkspace = (workspacePath: string) => this.locked(async () => {
+    const onWorkspace = (workspacePath: string, gitDir?: string) => this.locked(async () => {
       const state = this.data.live, task = state.tasks.find((item) => item.id === taskId); if (!task) return;
-      adopted = { path: workspacePath, previous: adopted ? adopted.previous : task.workspacePath };
-      if (task.workspacePath !== workspacePath) { task.workspacePath = workspacePath; task.updatedAt = this.time(); }
+      adopted = { path: workspacePath, previous: adopted ? adopted.previous : { path: task.workspacePath, gitDir: task.workspaceGitDir } };
+      if (task.workspacePath !== workspacePath || task.workspaceGitDir !== gitDir) { recordWorktree(task, workspacePath, gitDir); task.updatedAt = this.time(); }
       (this.data.jobWorkspaces ??= {})[taskId] = workspacePath;
       await this.persistJob('provider_worktree', 'Provider worktree recorded', `${task.title} runs in ${workspacePath}. It was recorded before the provider CLI started; no result is implied.`, 'The provider worktree'); this.emit();
     });
@@ -570,9 +580,11 @@ export class WorkspaceEngine {
         for (const parent of parents) sharedMessages.push({ id: randomUUID(), author: 'Accepted predecessor artifact', role: 'system', text: `${parent.title}\n${parent.artifact}\nWorkspace: ${parent.workspacePath ?? 'read-only inspection; no implementation worktree'}`, taskId: parent.id, source: 'live', createdAt: this.time() });
         const upstreamWorkspacePath = chosen ?? workspaces[0] ?? task.workspacePath;
         continuesOwnWorktree = !workspaces.length && !!task.workspacePath;
+        // The inherited worktree must still be the registration recorded with it, by the prerequisite that offers it or by this task.
+        const upstreamGitDir = (continuesOwnWorktree ? [task] : cliParents.filter((item) => item.workspacePath === upstreamWorkspacePath)).find((item) => item.workspaceGitDir)?.workspaceGitDir;
         const rank = (decision: Decision) => decision.taskIds.includes(task.id) ? 0 : decision.departmentId === task.departmentId ? 1 : decision.departmentId === 'product' ? 2 : 3;
         const decisions = state.decisions.filter((decision) => decision.status === 'resolved').sort((a, b) => rank(a) - rank(b) || (b.answeredAt ?? '').localeCompare(a.answeredAt ?? '')).map(({ id, title, answer, departmentId, taskIds, answeredAt }) => ({ id, title, answer, departmentId, taskIds, answeredAt }));
-        input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal, onWorkspace };
+        input = { provider: agent.provider, repoPath: state.company.repoPath!, ...(upstreamWorkspacePath ? { upstreamWorkspacePath } : {}), ...(upstreamWorkspacePath && upstreamGitDir ? { upstreamGitDir } : {}), decisions, task: structuredClone(task), agent: structuredClone(agent), mission: state.company.mission, messages: sharedMessages, signal: job.controller.signal, onWorkspace };
         this.activity(state, 'Native provider job started', `${agent.name} (${agent.provider}) is working on ${task.title}. Output will require founder review.`, task.departmentId);
         await this.persistJob('provider_started', 'Native provider job started', `${agent.name} (${agent.provider}) started ${task.title}. A start is not a completed or verified result.`, 'The provider job start'); this.emit();
       });
@@ -582,12 +594,12 @@ export class WorkspaceEngine {
         const state = this.data.live; const task = state.tasks.find((item) => item.id === taskId);
         delete this.data.jobWorkspaces?.[taskId];
         if (!task) return;
-        if (result.workspacePath) task.workspacePath = result.workspacePath;
+        if (result.workspacePath) recordWorktree(task, result.workspacePath, result.workspaceGitDir);
         // A run reports no worktree once the one it adopted is gone: restore the record that adoption replaced, as if it had never been made.
-        else if (adopted && task.workspacePath === adopted.path) { if (adopted.previous) task.workspacePath = adopted.previous; else delete task.workspacePath; }
+        else if (adopted && task.workspacePath === adopted.path) recordWorktree(task, adopted.previous.path, adopted.previous.gitDir);
         // The task's own retained worktree is gone (or was recorded by an earlier failed worktree add): forget it so the next Start creates a fresh one instead of failing on it again.
         const forgetOwnWorktree = continuesOwnWorktree && !!result.upstreamMissing && task.workspacePath === input!.upstreamWorkspacePath;
-        if (forgetOwnWorktree) delete task.workspacePath;
+        if (forgetOwnWorktree) recordWorktree(task, undefined, undefined);
         const error = forgetOwnWorktree ? `${result.error ?? 'The inherited task worktree does not exist.'} It was this task's own retained worktree, so the record was cleared; start the task again to run it in a fresh worktree.` : result.error;
         const output = [result.stdout, result.stderr && `STDERR\n${result.stderr}`, error].filter(Boolean).join('\n\n').slice(0, 250000);
         task.evidence.push(...(result.evidence ?? []));

@@ -2,7 +2,7 @@ import { lstat, open, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { extname, isAbsolute, relative, resolve, win32 } from 'node:path';
 import type { TaskFile, TaskFileResponse, TaskFilesResponse, WorkspaceState } from '../src/lib/types.ts';
-import { completeOrCapped, explicitWorktree, gitPath, registeredGitDir, runCommand } from './providers.ts';
+import { canonicalWorktreePath, completeOrCapped, explicitWorktree, gitPath, registeredGitDir, runCommand } from './providers.ts';
 import type { CommandRunner } from './providers.ts';
 
 const MAX_FILES = 200;
@@ -58,21 +58,22 @@ async function taskWorkspace(state: WorkspaceState, taskId: string, runner: Comm
   if (!task) throw new ArtifactError('Unknown task in the active workspace.', 404);
   if (!task.workspacePath) throw new ArtifactError('This task has no retained native worktree. Its reports and attached previews remain available in the Workbench.', 409);
   if (!state.company.repoPath) throw new ArtifactError('Connect the repository before inspecting task files.', 409);
-  const { workspace, common } = await retainedWorktree(state.company.repoPath, task.workspacePath, runner);
-  const gitDir = await registeredGitDir(common, workspace);
-  if (!gitDir) throw new ArtifactError('The task workspace is not a registered retained worktree of this repository.', 403);
+  const { workspace, gitDir } = await retainedWorktree(state.company.repoPath, task.workspacePath, runner, task.workspaceGitDir);
   return { workspace, gitDir };
 }
 
 /**
- * Canonical paths of the connected checkout, of a separate, registered worktree of it, and of the checkout's Git common dir. File inspection and worktree
- * removal both require this.
+ * Canonical paths of the connected checkout, of a separate, registered worktree of it, and of the checkout's Git common dir, and the gitdir registered
+ * for that worktree (see registeredGitDir): the one the task recorded, when it recorded one. File inspection and worktree removal both require this.
  */
-export async function retainedWorktree(repoPath: string, workspacePath: string, runner: CommandRunner): Promise<{ repo: string; workspace: string; common: string }> {
+export async function retainedWorktree(repoPath: string, workspacePath: string, runner: CommandRunner, recordedGitDir?: string): Promise<{ repo: string; workspace: string; common: string; gitDir: string }> {
   let repo: string, workspace: string, common: string;
   try { repo = await realpath(repoPath); workspace = await realpath(workspacePath); }
   catch { throw new ArtifactError('The connected repository or retained task worktree is no longer available.', 409); }
   if (repo === workspace || !(await stat(workspace)).isDirectory()) throw new ArtifactError('Task files require a separate retained Git worktree.', 403);
+  // Providers record canonical paths. A symlink an agent planted at the worktree or its mkdtemp directory would lead to another worktree, which can pass
+  // every check below; only a symlinked tmpdir() is resolved (see canonicalWorktreePath).
+  if (workspace !== await canonicalWorktreePath(workspacePath)) throw new ArtifactError('The task worktree’s recorded path now leads through a symlink to another directory, so it is not used.', 403);
   const repoRoot = await git(runner, repo, ['rev-parse', '--show-toplevel'], 8192);
   const workspaceRoot = await git(runner, workspace, ['rev-parse', '--show-toplevel'], 8192);
   const repoCommon = await git(runner, repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'], 8192);
@@ -95,7 +96,10 @@ export async function retainedWorktree(repoPath: string, workspacePath: string, 
     }
   }
   if (!registeredWorkspace) throw new ArtifactError('The task workspace is not a registered retained worktree of this repository.', 403);
-  return { repo, workspace, common };
+  // Exactly one registration names the worktree, and it is the one the task's run created or adopted: another one is another worktree.
+  const gitDir = await registeredGitDir(common, workspace);
+  if (!gitDir || (recordedGitDir !== undefined && gitDir !== recordedGitDir)) throw new ArtifactError('The task workspace is not a registered retained worktree of this repository.', 403);
+  return { repo, workspace, common, gitDir };
 }
 
 async function canonicalFile(workspace: string, path: string): Promise<string> {

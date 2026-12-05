@@ -248,16 +248,20 @@ export interface ProviderTaskInput {
   commandRunner?: CommandRunner;
   /** Caller supplies only an accepted predecessor or a direction-resolved continuation, serially. */
   upstreamWorkspacePath?: string;
+  /** The registered gitdir recorded with upstreamWorkspacePath (a run's workspaceGitDir), when there is one: the inherited worktree must still be registered there. */
+  upstreamGitDir?: string;
   /**
-   * Called with the worktree this run adopted (fresh once Git has created it, or the validated inherited one) and awaited before the native CLI
-   * starts, so the caller can save it: an unclean server stop while the CLI runs then cannot lose the worktree it edits. A rejection ends the run
-   * before launch, as a runner failure that reports the worktree.
+   * Called with the worktree this run adopted (fresh once Git has created it, or the validated inherited one) and the gitdir registered for it, and
+   * awaited before the native CLI starts, so the caller can save them: an unclean server stop while the CLI runs then cannot lose the worktree it
+   * edits. A rejection ends the run before launch, as a runner failure that reports the worktree.
    */
-  onWorkspace?: (workspacePath: string) => void | Promise<void>;
+  onWorkspace?: (workspacePath: string, gitDir: string) => void | Promise<void>;
 }
 
 export interface ProviderTaskResult extends CommandResult {
   workspacePath?: string;
+  /** The gitdir registered for workspacePath (`<common>/worktrees/<id>`) in the connected repository, when the run confirmed it. */
+  workspaceGitDir?: string;
   evidence?: Evidence[];
   error?: string;
   directionRequest?: { question: string; options?: Array<{ id: string; label: string; description: string }>; recommendationId?: string };
@@ -397,6 +401,16 @@ export async function registeredGitDir(commonDir: string, workspace: string): Pr
 }
 
 /**
+ * A recorded task worktree path, `<holder>/startup-team-task-XXXXXX/workspace`, with only `<holder>` canonicalized: tmpdir() can be a symlink (/var on
+ * macOS), so older saves can spell it another way. The mkdtemp directory and the worktree are never followed, because an agent that can write
+ * tmpdir() can replace either with a symlink to another worktree. When the holder cannot be resolved, the path is returned as given.
+ */
+export async function canonicalWorktreePath(path: string): Promise<string> {
+  const holder = dirname(dirname(path)), canonical = await realpath(holder).catch(() => null);
+  return canonical === null ? path : join(canonical, basename(dirname(path)), basename(path));
+}
+
+/**
  * Global git options for a worktree an agent may have touched. With the registered gitdir and the work tree given explicitly, git reads no `.git`
  * file in the worktree, so its config, fsmonitor hook and filters come only from the connected repository and the founder's own Git config.
  * Diffs there also need `--ignore-submodules=all`: checking a submodule would run git inside a nested `.git` that the agent could have written.
@@ -494,8 +508,8 @@ async function discardFailedAdd(directory: string, workspace: string, repoPath: 
 export async function runProviderTask(input: ProviderTaskInput): Promise<ProviderTaskResult> {
   const runner = withCwdCheck(input.commandRunner ?? runCommand);
   const records: Evidence[] = [];
-  let workspacePath: string | undefined;
-  const failure = (error: string): ProviderTaskResult => ({ exitCode: null, stdout: '', stderr: '', error, workspacePath, evidence: records, worktreeChanged: workspacePath ? true : undefined, interrupted: input.signal?.aborted ?? false });
+  let workspacePath: string | undefined, workspaceGitDir: string | undefined;
+  const failure = (error: string): ProviderTaskResult => ({ exitCode: null, stdout: '', stderr: '', error, workspacePath, ...(workspacePath && workspaceGitDir ? { workspaceGitDir } : {}), evidence: records, worktreeChanged: workspacePath ? true : undefined, interrupted: input.signal?.aborted ?? false });
   const upstreamMissing = (error: string): ProviderTaskResult => ({ ...failure(error), upstreamMissing: true });
   try {
     if (!Object.hasOwn(RUN_ARGS, input.provider)) return failure('Unsupported provider.');
@@ -518,13 +532,16 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       const candidateWorkspace = await realpath(input.upstreamWorkspacePath).catch((error: unknown) => { if (missingPath(error)) return null; throw error; });
       if (candidateWorkspace === null) return upstreamMissing('The inherited task worktree does not exist. It may have been removed outside this workspace; no provider was started.');
       if (candidateWorkspace === await realpath(input.repoPath)) return failure('The original checkout cannot be used as an inherited task workspace.');
+      // An agent that can write tmpdir() can replace the worktree, or the mkdtemp directory holding it, with a symlink to another worktree.
+      if (candidateWorkspace !== await canonicalWorktreePath(input.upstreamWorkspacePath)) return failure('The inherited task worktree’s recorded path now leads through a symlink to another directory, so it was not used. No provider was started; check the retained worktree.');
       // An earlier agent could have rewritten the inherited worktree's .git file, so its identity comes from the connected repository's registrations.
       gitDir = await registeredGitDir(commonDir, candidateWorkspace);
       if (!gitDir) return failure('The inherited workspace is not a worktree of the connected repository.');
+      if (input.upstreamGitDir !== undefined && gitDir !== input.upstreamGitDir) return failure('The inherited worktree is no longer the Git registration its task recorded in the connected repository. No provider was started; check the retained worktree.');
       const upstreamRevision = await worktreeGit(runner, gitDir, candidateWorkspace, ['rev-parse', '--verify', 'HEAD'], gitOptions);
       if (upstreamRevision.exitCode !== 0) return failure('The inherited workspace has no valid committed base revision.');
       baseRevision = upstreamRevision.stdout.trim();
-      workspacePath = candidateWorkspace;
+      workspacePath = candidateWorkspace; workspaceGitDir = gitDir;
       records.push(evidence('Inherited accepted task workspace', `Continuing in ${workspacePath}. Changes include accepted predecessor work or a direction-resolved continuation; final diff is cumulative against HEAD. No changes are merged into the original checkout.`, 'command'));
     } else {
       // Record the canonical path, as for an inherited worktree, so one worktree has one spelling even when tmpdir() is a symlink (/var on macOS).
@@ -538,8 +555,9 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
       workspacePath = createdWorkspace;
       gitDir = await registeredGitDir(commonDir, createdWorkspace);
       if (!gitDir) return failure('Git did not register the isolated worktree it created. Check git worktree list in the connected repository.');
+      workspaceGitDir = gitDir;
     }
-    await input.onWorkspace?.(workspacePath);
+    await input.onWorkspace?.(workspacePath, gitDir);
     // The .git file is compared after the run. The CLI's own git commands run in the worktree through it, so it must name the registered gitdir first.
     // Validated this strictly, an unchanged file after the run also means an unchanged Git identity.
     const pointer = await smallFile(join(workspacePath!, '.git'));
@@ -576,7 +594,7 @@ export async function runProviderTask(input: ProviderTaskInput): Promise<Provide
     const worktreeChanged = comparisonIncomplete || before !== after;
     records.push(evidence('Task workspace comparison', comparisonIncomplete ? 'Before/after Git diff or untracked-file metadata comparison was incomplete. Treat the workspace as changed and require renewed review.' : worktreeChanged ? 'The tracked diff or untracked-file metadata changed during this task. Re-review inherited delivery work before acceptance.' : 'The tracked diff and untracked-file metadata were unchanged during this task. This does not prove tests passed and excludes Git-ignored files.', 'command'));
     return {
-      ...result, workspacePath, evidence: records, directionRequest: report?.directionRequest, worktreeChanged,
+      ...result, workspacePath, workspaceGitDir, evidence: records, directionRequest: report?.directionRequest, worktreeChanged,
       blockedReason: report?.invalidDirection ? 'Malformed founder direction request: a valid question and summary are required before continuing.' : report?.status === 'blocked' ? report.summary : undefined,
       error: identityChanged ? 'The agent changed the worktree’s .git file during the task, so the worktree’s Git identity is no longer trusted. Review the retained worktree.' : result.timedOut ? 'Provider task reached its time limit; partial work was retained.' : result.truncated ? 'Provider output reached its limit; partial work was retained.' : result.exitCode !== 0 && !result.interrupted ? 'Provider task did not exit successfully. Review its output and retained worktree.' : report?.invalidDirection ? 'Agent requested founder direction without a valid question and summary. Review its report before restarting the task.' : undefined,
     };

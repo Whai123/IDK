@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { access, lstat, mkdtemp, readdir, readFile, readlink, realpath, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
+import { access, lstat, mkdtemp, readdir, readFile, readlink, realpath, rename, writeFile, rm, symlink, mkdir } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { inspectRepository } from '../server/inspector.ts';
-import { checkProviders, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
+import { checkProviders, registeredGitDir, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
 import type { CommandRunner, ProviderTaskInput, ProviderTaskResult } from '../server/providers.ts';
 import { commitSubmodule, plantSubmoduleGitfile, rewriteGitPointer } from './helpers/git-escape.ts';
 
@@ -282,6 +282,44 @@ test('a worktree created under a symlinked tmpdir() is recorded by the canonical
     if (previous === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = previous;
     await cleanup(path, result); await rm(alias, { force: true }); await rm(real, { recursive: true, force: true });
   }
+});
+
+test('an inherited run never follows a symlink planted at the worktree or its mkdtemp directory, and requires the registration its task recorded', async () => {
+  await withTemporaryDirectory(async (temporary) => {
+    const path = await repository(true), common = await realpath(join(path, '.git'));
+    const git = async (args: string[]) => { const result = await runCommand('git', args, { cwd: path }); assert.equal(result.exitCode, 0, result.stderr); };
+    // The founder's own linked worktrees of the same repository, with uncommitted work.
+    const founder = join(temporary, 'founder-feature'), nested = join(temporary, 'nested', 'workspace');
+    await git(['worktree', 'add', '-q', '-b', 'feature', founder]); await git(['worktree', 'add', '-q', '--detach', nested, 'HEAD']);
+    const launches: string[] = [], adopted: string[][] = [];
+    const runner = providerRunner(async (_command, _args, options) => { launches.push(options!.cwd!); await writeFile(join(options!.cwd!, 'agent.md'), 'Agent notes\n'); return { exitCode: 0, stdout: '', stderr: '' }; });
+    const onWorkspace = (workspace: string, gitDir: string) => { adopted.push([workspace, gitDir]); };
+    const [first, sibling, third] = [await runProviderTask({ ...input(path, runner), onWorkspace }), await runProviderTask(input(path, runner)), await runProviderTask(input(path, runner))];
+    for (const result of [first, sibling, third]) { assert.ok(result.workspacePath, result.error); assert.equal(result.workspaceGitDir, await registeredGitDir(common, result.workspacePath)); }
+    assert.deepEqual(adopted, [[first.workspacePath, first.workspaceGitDir]], 'the run reports the registration with the worktree before its CLI starts');
+    launches.length = 0;
+    // A worktree whose registration is not the one its task recorded is refused before launch; the recorded one is inherited.
+    const other = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: first.workspacePath, upstreamGitDir: sibling.workspaceGitDir });
+    assert.match(other.error ?? '', /registration/); assert.equal(other.workspacePath, undefined);
+    const same = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: first.workspacePath, upstreamGitDir: first.workspaceGitDir });
+    assert.equal(same.error, undefined); assert.equal(same.workspaceGitDir, first.workspaceGitDir); assert.deepEqual(launches, [first.workspacePath]);
+    // The worktree moved away, its registration pruned, then a symlink to the founder's worktree planted at its path: one registration resolves to it.
+    await rename(first.workspacePath!, `${first.workspacePath}-moved`); await git(['worktree', 'prune']); await symlink(founder, first.workspacePath!);
+    for (const upstreamGitDir of [undefined, first.workspaceGitDir]) {
+      const planted = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: first.workspacePath, ...(upstreamGitDir ? { upstreamGitDir } : {}) });
+      assert.match(planted.error ?? '', /symlink/); assert.equal(planted.workspacePath, undefined);
+    }
+    // The mkdtemp directory that holds a worktree replaced by a symlink to a directory holding another registered worktree.
+    const holder = dirname(sibling.workspacePath!); await rename(holder, `${holder}-moved`); await git(['worktree', 'prune']); await symlink(dirname(nested), holder);
+    const parent = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: sibling.workspacePath });
+    assert.match(parent.error ?? '', /symlink/); assert.equal(parent.workspacePath, undefined);
+    assert.deepEqual(launches, [first.workspacePath], 'no CLI started in the founder’s worktrees');
+    for (const target of [founder, nested]) assert.equal(await access(join(target, 'agent.md')).then(() => true, () => false), false);
+    // tmpdir() may itself be a symlink (/var on macOS), and older saves can hold that spelling: only the directory holding the mkdtemp directory is resolved.
+    const alias = join(temporary, 'tmp-alias'); await symlink(temporary, alias);
+    const spelled = await runProviderTask({ ...input(path, runner), upstreamWorkspacePath: join(alias, basename(dirname(third.workspacePath!)), 'workspace'), upstreamGitDir: third.workspaceGitDir });
+    assert.equal(spelled.error, undefined); assert.equal(spelled.workspacePath, third.workspacePath, 'the canonical path is recorded');
+  });
 });
 
 test('accepted predecessor content reaches the next role in a validated retained worktree', async () => {
