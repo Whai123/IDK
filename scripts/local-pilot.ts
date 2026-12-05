@@ -8,7 +8,7 @@ import { ActionError, WorkspaceEngine } from '../server/engine.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { createWorkspaceServer } from '../server/index.ts';
 import { inspectRepository } from '../server/inspector.ts';
-import { checkProviders, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
+import { checkProviders, gitPath, runCommand, runProviderTask, settleProviderKills } from '../server/providers.ts';
 import type { CommandRunner } from '../server/providers.ts';
 import { WorkspaceStore } from '../server/store.ts';
 import { removeTaskWorktree } from '../server/worktrees.ts';
@@ -72,7 +72,7 @@ export async function checkPilotReadiness(options: PilotOptions): Promise<PilotR
     const ignored = await git(['check-ignore', '-q', '--', '.startup-os/local-pilot/probe']);
     add('Ignored pilot storage', successful(ignored), '.startup-os/local-pilot must be Git-ignored so pilot state stays outside the source baseline.');
     const common = await git(['rev-parse', '--path-format=absolute', '--git-common-dir']);
-    add('Writable Git storage', successful(common) && await writable(resolve(repoPath, common.stdout.trim())), 'Git must be able to register a retained worktree.');
+    add('Writable Git storage', successful(common) && await writable(resolve(repoPath, gitPath(common.stdout))), 'Git must be able to register a retained worktree.');
   } catch { add('Git checks', false, 'Git checks could not finish. Install Git and run this command inside the repository.'); }
   add('Writable checkout', await writable(repoPath), 'The launcher needs writable ignored local state storage.');
   add('Writable temporary storage', await writable(options.temporaryDirectory ?? tmpdir()), 'The native adapter creates retained task worktrees in the operating system temporary directory.');

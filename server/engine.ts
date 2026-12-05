@@ -55,6 +55,8 @@ function string(value: unknown, label: string, max: number, allowEmpty = false):
   if (typeof value !== 'string' || (!allowEmpty && !value.trim()) || value.length > max || value.includes('\0')) throw new ActionError(`${label} must be ${allowEmpty ? '' : 'nonempty '}text, at most ${max} characters.`);
   return value.trim();
 }
+// Validated as text, but used exactly as given: a directory name can begin or end in whitespace.
+function rawString(value: unknown, label: string, max: number): string { string(value, label, max); return value as string; }
 function choice<T extends string>(value: unknown, allowed: ReadonlySet<T>, label: string): T {
   if (typeof value !== 'string' || !allowed.has(value as T)) throw new ActionError(`Invalid ${label}.`);
   return value as T;
@@ -77,7 +79,7 @@ export function validateAction(input: unknown): WorkspaceAction {
   switch (a.type) {
     case 'set_mission': keys(a, ['type', 'mission']); return { type: a.type, mission: string(a.mission, 'Mission', LIMITS.missionChars) };
     case 'rename_company': keys(a, ['type', 'name']); return { type: a.type, name: string(a.name, 'Company name', LIMITS.companyNameChars) };
-    case 'connect_repo': keys(a, ['type', 'path', 'mission']); return { type: a.type, path: string(a.path, 'Repository path', LIMITS.repoPathChars), ...(a.mission === undefined ? {} : { mission: string(a.mission, 'Mission', LIMITS.missionChars) }) };
+    case 'connect_repo': keys(a, ['type', 'path', 'mission']); return { type: a.type, path: rawString(a.path, 'Repository path', LIMITS.repoPathChars), ...(a.mission === undefined ? {} : { mission: string(a.mission, 'Mission', LIMITS.missionChars) }) };
     case 'set_mode': keys(a, ['type', 'mode']); return { type: a.type, mode: choice(a.mode, new Set(['demo', 'live']), 'mode') };
     case 'reset_demo': case 'inspect_repo': case 'run_demo_cycle': keys(a, ['type']); return { type: a.type };
     case 'set_config': {
@@ -306,7 +308,7 @@ export class WorkspaceEngine {
       return { path: state.company.repoPath, connect: this.connected, inspection: await this.adapters.inspectRepository(state.company.repoPath) };
     }
     const connect = ++this.connectRequests;
-    const path = await realpath(action.path).catch(() => { throw new ActionError('That local repository path does not exist.'); });
+    const path = await realpath(action.path).catch(() => { throw new ActionError(`That local repository path does not exist.${action.path.trim() !== action.path ? ' Check for spaces at its start or end.' : ''}`); });
     if (!(await stat(path)).isDirectory()) throw new ActionError('The repository path must be a directory.');
     if (this.job) throw new ActionError('Pause the running provider job before changing repositories.', 409);
     const inspection = await this.adapters.inspectRepository(path);

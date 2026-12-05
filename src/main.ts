@@ -771,7 +771,8 @@ app.addEventListener('submit', event => {
       void requestAction({ type: 'set_mission', mission: field.value.trim() }, ['settings-mission', 'modal-mission']);
       break;
     }
-    case 'repository': void requestAction({ type: 'connect_repo', path: inputValue('#repo-path') }, ['repo-path']); break;
+    // Sent untrimmed: a directory name can begin or end in whitespace.
+    case 'repository': void requestAction({ type: 'connect_repo', path: form.querySelector<HTMLInputElement>('#repo-path')!.value }, ['repo-path']); break;
     case 'decision': void requestAction({ type: 'resolve_decision', decisionId: form.dataset.id!, answer: inputValue('textarea') }, [`direction-${form.dataset.id}`]); break;
     case 'message': void requestAction({ type: 'send_message', text: inputValue('#founder-message') }, ['founder-message']); break;
     case 'runtime': void requestAction({ type: 'set_config', config: { autoInspect: form.querySelector<HTMLInputElement>('#auto-inspect')!.checked, allowProviderRuns: form.querySelector<HTMLInputElement>('#provider-runs')!.checked, cycleSeconds: Number(inputValue('#cycle-seconds')) } }, ['auto-inspect', 'provider-runs', 'cycle-seconds']); break;

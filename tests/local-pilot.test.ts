@@ -10,16 +10,16 @@ import { runCommand } from '../server/providers.ts';
 import type { CommandRunner } from '../server/providers.ts';
 import { launchLocalPilot, parsePilotArgs } from '../scripts/local-pilot.ts';
 
-async function fixture(t: TestContext, run?: EngineAdapters['runProviderTask']) {
+async function fixture(t: TestContext, run?: EngineAdapters['runProviderTask'], layout: { repo?: string; gitDir?: string } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'startup-local-pilot-test-'));
-  const repoPath = join(directory, 'repo');
+  const repoPath = join(directory, layout.repo ?? 'repo');
   const codexHome = join(directory, 'cli-runtime');
   const retained = join(directory, 'retained');
   await Promise.all([mkdir(repoPath), mkdir(codexHome), mkdir(retained)]);
   await writeFile(join(repoPath, '.gitignore'), '.startup-os/\n.cache/\nnode_modules/\ndist/\n');
   await writeFile(join(repoPath, 'README.md'), 'A fixture for a bounded local pilot.\n');
   for (const args of [
-    ['init', '-q'],
+    ['init', '-q', ...(layout.gitDir ? ['--separate-git-dir', join(directory, layout.gitDir)] : [])],
     ['add', '.gitignore', 'README.md'],
     ['-c', 'user.name=Pilot Fixture', '-c', 'user.email=pilot@example.invalid', 'commit', '-qm', 'Fixture baseline'],
   ]) {
@@ -80,6 +80,22 @@ test('local pilot delivers only its Engineering and dependent QA jobs and leaves
   assert.equal(result.state.config.allowProviderRuns, false);
   assert.ok(result.state.tasks.every(task => task.status !== 'done'));
   assert.equal((await runCommand('git', ['status', '--porcelain'], { cwd: f.repoPath })).stdout, '');
+});
+
+test('a repository whose path and Git directory end in whitespace passes readiness and is the repository the pilot connects', async t => {
+  const f = await fixture(t, undefined, { repo: 'My Project ', gitDir: 'store ' });
+  // A sibling without the trailing space, as a copied or synced folder leaves.
+  await mkdir(join(f.directory, 'My Project'));
+  const checked = await launchLocalPilot(f.options);
+  assert.equal(checked.kind, 'readiness');
+  if (checked.kind !== 'readiness') return;
+  assert.ok(checked.readiness.ready, JSON.stringify(checked.readiness.checks.filter(check => !check.ok)));
+  const result = await launchLocalPilot({ ...f.options, run: true });
+  assert.equal(result.kind, 'mission');
+  if (result.kind !== 'mission') return;
+  t.after(result.close);
+  assert.equal(result.state.company.repoPath, checked.readiness.repoPath);
+  assert.equal(f.calls[0].repoPath, checked.readiness.repoPath);
 });
 
 test('local pilot refuses a dirty repository before any model job', async t => {

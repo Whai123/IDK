@@ -1,7 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { Task } from '../src/lib/types.ts';
 import { WorkspaceEngine, validateAction, validateTemplate } from '../server/engine.ts';
+import { inspectRepository } from '../server/inspector.ts';
+import { runCommand } from '../server/providers.ts';
 import type { EngineAdapters } from '../server/engine.ts';
 import { appendCheckpoint, createCheckpoint, HISTORY_BYTE_LIMIT, HISTORY_RETAINED_LIMIT, freshWorkspace } from '../server/store.ts';
 import type { HistoryEntry, WorkspaceState } from '../src/lib/types.ts';
@@ -334,6 +339,26 @@ test('server validation uses the shared input limits and provider list', () => {
     validateAction({ type: 'add_agent', name: 'New role', role: 'Scoped work.', departmentId: 'marketing', provider });
   }
   assert.throws(() => validateAction({ type: 'add_agent', name: 'New role', role: 'Scoped work.', departmentId: 'marketing', provider: 'other' }), /provider/);
+});
+
+test('connect_repo connects a repository whose path ends in whitespace, never its sibling without the whitespace', async (t) => {
+  const { engine, adapters } = await fixture(t);
+  adapters.inspectRepository = inspectRepository;
+  const parent = await realpath(await mkdtemp(join(tmpdir(), 'startup-engine-space-'))); t.after(() => rm(parent, { recursive: true, force: true }));
+  const commit = async (repo: string, text: string) => {
+    await mkdir(repo);
+    await writeFile(join(repo, 'README.md'), text);
+    for (const args of [['init', '-q'], ['add', 'README.md'], ['-c', 'user.name=Engine Test', '-c', 'user.email=engine@example.test', 'commit', '-qm', 'Fixture']]) assert.equal((await runCommand('git', args, { cwd: repo })).exitCode, 0);
+  };
+  const spaced = join(parent, 'My Project ');
+  await commit(spaced, '# The spaced repository\n');
+  assert.equal((validateAction({ type: 'connect_repo', path: spaced }) as { path: string }).path, spaced);
+  assert.throws(() => validateAction({ type: 'connect_repo', path: ' \t ' }), /Repository path/);
+  await engine.dispatch({ type: 'connect_repo', path: spaced });
+  assert.equal(engine.getState().company.repoPath, spaced, 'connected without a sibling');
+  await commit(join(parent, 'My Project'), '# Another repository\n');
+  await engine.dispatch({ type: 'connect_repo', path: spaced });
+  assert.equal(engine.getState().company.repoPath, spaced, 'connected the named repository, not its sibling');
 });
 
 test('a chosen handoff worktree survives a re-run after the provider reports its canonical path', async (t) => {
